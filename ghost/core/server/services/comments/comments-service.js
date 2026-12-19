@@ -1,8 +1,7 @@
 const tpl = require('@tryghost/tpl');
 const errors = require('@tryghost/errors');
-const { MemberCommentEvent } = require('../../../shared/events');
-const DomainEvents = require('@tryghost/domain-events');
-const { byNQL } = require('../../models/base/plugins/bulk-filters');
+const moment = require('moment-timezone');
+const { builder: f, narrow, refine } = require('../../lib/filters');
 
 const messages = {
   commentNotFound: 'Comment could not be found',
@@ -19,6 +18,8 @@ const messages = {
   cannotPinDeletedComment: 'Deleted comments cannot be pinned',
   invalidPinnedValue: 'Pinned must be a boolean value',
 };
+
+const commentLikes = f.on('comment_likes');
 
 const COMMENT_LIKE_SCORE = 1;
 const COMMENT_DISLIKE_SCORE = -1;
@@ -100,6 +101,11 @@ function getSafeWriteOptions(options = {}) {
   };
 }
 
+// Timestamps written by this service all come from this one function.
+function now() {
+  return moment().toDate();
+}
+
 class CommentsService {
   constructor({
     config,
@@ -111,6 +117,12 @@ class CommentsService {
     urlService,
     urlUtils,
     contentGating,
+    DomainEvents,
+    MemberCommentEvent,
+    byNQL,
+    t,
+    createUnsubscribeUrl,
+    readTemplate,
   }) {
     /** @private */
     this.models = models;
@@ -124,6 +136,15 @@ class CommentsService {
     /** @private */
     this.urlService = urlService;
 
+    /** @private */
+    this.DomainEvents = DomainEvents;
+
+    /** @private */
+    this.MemberCommentEvent = MemberCommentEvent;
+
+    /** @private */
+    this.byNQL = byNQL;
+
     const Emails = require('./comments-service-emails');
     /** @private */
     this.emails = new Emails({
@@ -135,6 +156,9 @@ class CommentsService {
       settingsHelpers,
       urlService,
       urlUtils,
+      t,
+      createUnsubscribeUrl,
+      readTemplate,
     });
   }
 
@@ -250,13 +274,13 @@ class CommentsService {
    * serializer's hidden/deleted redaction.
    */
   async #getReadableCommentByID(id, options = {}, requiredColumns = []) {
-    const readableFilter = `status:[${COMMENT_STATUSES_READABLE.join(',')}]`;
+    const readableFilter = f.in('status', COMMENT_STATUSES_READABLE);
     const model = await this.models.Comment.findOne(
       { id },
       withRequiredColumns(
         {
           ...options,
-          filter: options.filter ? `(${options.filter})+${readableFilter}` : readableFilter,
+          filter: refine(options.filter, narrow(readableFilter)),
         },
         ['status', ...requiredColumns],
       ),
@@ -550,9 +574,7 @@ class CommentsService {
    * @typedef {Object} AdminBrowseAllOptions
    * @property {boolean} includeNested - If true, include replies in flat list; if false, only top-level comments
    * @property {string[]} [withRelated] - Relations to include (e.g. ['member', 'post'])
-   * @property {string} [filter] - NQL filter string
-   * @property {Function} [mongoTransformer] - Function to transform parsed NQL filter
-   * @property {{op: string, value: number}} [reportCount] - Filter by report count (op: '=', '>', '>=', '<', '<=', '!=')
+   * @property {import('../../lib/filters').Condition} [filter]
    * @property {string} order - Order string (e.g. 'created_at desc')
    * @property {number} [page] - Page number
    * @property {number} [limit] - Results per page
@@ -567,15 +589,7 @@ class CommentsService {
    *
    * @param {AdminBrowseAllOptions} options
    */
-  async getAdminAllComments({
-    includeNested,
-    filter,
-    mongoTransformer,
-    reportCount,
-    order,
-    page,
-    limit,
-  }) {
+  async getAdminAllComments({ includeNested, filter, order, page, limit }) {
     const postUrlRelations = this.urlService
       .getRequiredRelations()
       .map((relation) => `post.${relation}`);
@@ -596,8 +610,6 @@ class CommentsService {
     return await this.models.Comment.findPage({
       withRelated,
       filter,
-      mongoTransformer,
-      reportCount,
       order,
       page,
       limit,
@@ -662,7 +674,7 @@ class CommentsService {
         }
       }
 
-      editData.pinned_at = data.pinned ? existingComment.get('pinned_at') || new Date() : null;
+      editData.pinned_at = data.pinned ? existingComment.get('pinned_at') || now() : null;
     }
 
     return await this.models.Comment.edit(editData, {
@@ -706,7 +718,7 @@ class CommentsService {
 
     const { page, limit } = options;
     const result = await this.models.CommentReport.findPage({
-      filter: `comment_id:'${commentId}'`,
+      filter: f.eq('comment_id', commentId),
       withRelated: ['member'],
       order: 'created_at desc',
       page,
@@ -726,7 +738,10 @@ class CommentsService {
 
     const { page, limit } = options;
     const result = await this.models.CommentLike.findPage({
-      filter: `comment_id:'${commentId}'+score:${COMMENT_LIKE_SCORE}`,
+      filter: commentLikes.and(
+        commentLikes.eq('comment_id', commentId),
+        commentLikes.eq('score', COMMENT_LIKE_SCORE),
+      ),
       withRelated: ['member'],
       order: 'created_at desc',
       page,
@@ -746,7 +761,10 @@ class CommentsService {
 
     const { page, limit } = options;
     const result = await this.models.CommentLike.findPage({
-      filter: `comment_id:'${commentId}'+score:${COMMENT_DISLIKE_SCORE}`,
+      filter: commentLikes.and(
+        commentLikes.eq('comment_id', commentId),
+        commentLikes.eq('score', COMMENT_DISLIKE_SCORE),
+      ),
       withRelated: ['member'],
       order: 'created_at desc',
       page,
@@ -815,8 +833,8 @@ class CommentsService {
       await this.sendNewCommentNotifications(model);
     }
 
-    DomainEvents.dispatch(
-      MemberCommentEvent.create({
+    this.DomainEvents.dispatch(
+      this.MemberCommentEvent.create({
         memberId: member,
         postId: post,
         commentId: model.id,
@@ -895,8 +913,8 @@ class CommentsService {
       await this.sendNewCommentNotifications(model);
     }
 
-    DomainEvents.dispatch(
-      MemberCommentEvent.create({
+    this.DomainEvents.dispatch(
+      this.MemberCommentEvent.create({
         memberId: member,
         postId: parentComment.get('post_id'),
         commentId: model.id,
@@ -969,7 +987,7 @@ class CommentsService {
     const model = await this.models.Comment.edit(
       {
         html: comment,
-        edited_at: new Date(),
+        edited_at: now(),
       },
       {
         id,
@@ -983,13 +1001,12 @@ class CommentsService {
 
   /**
    * Bulk update comment status based on NQL filter
-   * @param {string} filter - NQL filter string (e.g., "member_id:'abc123'+status:published")
    * @param {string} status - New status ('hidden', 'published', 'deleted')
    */
   async bulkUpdateStatus(filter, status) {
     await this.models.Comment.bulkEditWhere({
       data: { status },
-      where: byNQL(filter),
+      where: await this.byNQL(filter),
     });
   }
 

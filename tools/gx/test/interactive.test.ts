@@ -9,7 +9,7 @@ const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
-async function fixture() {
+async function fixture({ now = '2026-10-26T12:00:00Z', baseline = '2026-10-21T12:00:00Z' } = {}) {
   const root = await mkdtemp(join(import.meta.dirname, '../.gx-interactive-'));
   roots.push(root);
   for (const directory of [
@@ -18,6 +18,8 @@ async function fixture() {
     'ghost/core/server/data/db',
     'ghost/core/server/data/schema',
     'ghost/core/server/models',
+    'ghost/core/legacy-registry',
+    'ghost/bootstrap',
   ]) {
     await mkdir(join(root, directory), { recursive: true });
   }
@@ -45,12 +47,27 @@ export const parseEnv = () => ({});
 export const resolveGhostDevEnv = async () => ({GHOST_DEV_NAME: 'fixture', GHOST_DEV_HOSTNAME: 'fixture.local', GHOST_DEV_PORT: '2400', GHOST_DEV_BACKEND_PORT: '2401', GHOST_DEV_DATABASE: 'fixture_db'});
 `,
   );
+  // The REPL provides the logger, then registers the adapter manager and the
+  // limit service from the shared phase in the legacy registry, as boot does.
+  await writeFile(
+    join(root, 'ghost/bootstrap/index.js'),
+    `exports.composition = {
+  provideLogger: () => { process.stdout.write('LOGGER_PROVIDED\\n'); },
+  provideAdapterManager: () => ({fixture: true}),
+  startShared: async () => ({limits: {fixture: true}}),
+};`,
+  );
+  await writeFile(
+    join(root, 'ghost/core/legacy-registry/index.js'),
+    `exports.registerAdapterManager = (manager) => { if (manager.fixture) process.stdout.write('ADAPTERS_REGISTERED\\n'); };
+exports.registerLimits = (limits) => { if (limits.fixture) process.stdout.write('LIMITS_REGISTERED\\n'); };`,
+  );
   await writeFile(
     join(root, 'ghost/core/server/models/index.js'),
     'exports.User = {findOne: () => {}};',
   );
   await writeFile(
-    join(root, 'ghost/core/server/data/schema/index.js'),
+    join(root, 'ghost/core/server/data/schema/index.ts'),
     `
 exports.tables = {posts: {title: {type: 'string'}, created_at: {type: 'dateTime'}, updated_at: {type: 'dateTime'}}, members: {created_at: {type: 'dateTime'}}, roles: {name: {type: 'string'}}};
 `,
@@ -59,7 +76,9 @@ exports.tables = {posts: {title: {type: 'string'}, created_at: {type: 'dateTime'
     join(root, 'ghost/core/server/data/db/index.js'),
     `
 process.stdout.write('DB_LOADED\\n');
-const knex = Object.assign(() => ({max: () => ({first: async () => ({created_at: process.env.NO_BASELINE ? null : new Date(Date.now() - 5 * 86400000)})})}), {
+// Each command runs in its own child process, so the clock cannot leak between tests.
+require('node:test').mock.timers.enable({apis: ['Date'], now: ${Date.parse(now)}});
+const knex = Object.assign(() => ({max: () => ({first: async () => ({created_at: process.env.NO_BASELINE ? null : new Date(${JSON.stringify(baseline)})})})}), {
   fixtureEnv: {cwd: process.cwd(), database: process.env.database__connection__database, source: process.execArgv.includes('--conditions=source')},
   destroy: async () => process.stdout.write('DESTROYED\\n'),
   transaction: async (callback) => {
@@ -83,7 +102,7 @@ function run(root: string, args: string[], input = '', env: Record<string, strin
     input,
     encoding: 'utf8',
     timeout: 10000,
-    env: { NODE_REPL_HISTORY: '', NO_COLOR: '1', ...env },
+    env: { NODE_REPL_HISTORY: '', NO_COLOR: '1', TZ: 'UTC', ...env },
   });
 }
 
@@ -104,6 +123,9 @@ test('REPL forwards input, exposes and restores context on reset, and closes the
   );
   assert.equal(result.error, undefined, result.stdout + result.stderr);
   assert.equal(result.status, 0, result.stdout + result.stderr);
+  // Before the models load, which capture adapters when they load and check
+  // limits when called.
+  assert.match(result.stdout, /LOGGER_PROVIDED\nADAPTERS_REGISTERED\nLIMITS_REGISTERED\nDB_LOADED/);
   assert.match(result.stdout, /REPL_CONTEXT function true function true/);
   assert.match(result.stdout, /REPL_RESET function true function true/);
   const environment = result.stdout.match(/REPL_ENV ({[^\n]+})/);
@@ -158,11 +180,55 @@ test('shift-dates preserves confirmation cancellation without changing any rows'
   assert.match(result.stdout, /DESTROYED/);
 });
 
-test('shift-dates derives its default offset from logins and handles an empty baseline', async () => {
+for (const { name, zone, now, baseline, offset } of [
+  {
+    name: 'UTC',
+    zone: 'UTC',
+    now: '2026-10-26T12:00:00Z',
+    baseline: '2026-10-21T12:00:00Z',
+    offset: 5,
+  },
+  {
+    name: 'UK clocks going back',
+    zone: 'Europe/London',
+    now: '2026-10-26T12:00:00Z',
+    baseline: '2026-10-21T12:00:00Z',
+    offset: 5,
+  },
+  {
+    name: 'US clocks going back',
+    zone: 'America/New_York',
+    now: '2026-11-02T12:00:00Z',
+    baseline: '2026-10-28T12:00:00Z',
+    offset: 5,
+  },
+  {
+    name: 'UK clocks going forward',
+    zone: 'Europe/London',
+    now: '2026-03-30T12:00:00Z',
+    baseline: '2026-03-25T12:00:00Z',
+    offset: 5,
+  },
+  {
+    name: 'partial day across UK clocks going forward',
+    zone: 'Europe/London',
+    now: '2026-03-30T12:00:00Z',
+    baseline: '2026-03-25T12:30:00Z',
+    offset: 4,
+  },
+]) {
+  test(`shift-dates derives its default offset in whole UTC days (${name})`, async () => {
+    const root = await fixture({ now, baseline });
+    const result = run(root, ['data', 'shift-dates', '--force'], '', { TZ: zone });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, new RegExp(`interval ${offset} day`));
+    assert.match(result.stdout, /COMMIT/);
+    assert.match(result.stdout, /DESTROYED/);
+  });
+}
+
+test('shift-dates handles an empty baseline without changing any rows', async () => {
   const root = await fixture();
-  const result = run(root, ['data', 'shift-dates', '--force']);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /interval 5 day/);
   const empty = run(root, ['data', 'shift-dates', '--force'], '', { NO_BASELINE: '1' });
   assert.equal(empty.status, 0, empty.stdout + empty.stderr);
   assert.match(empty.stdout, /No data to use as baseline/);

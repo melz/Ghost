@@ -1,5 +1,9 @@
 {
     "core": {
+        "invite_emails_limit_usage": {
+            "defaultValue": null,
+            "type": "object"
+        },
         "last_mentions_report_email_timestamp": {
             "defaultValue": null,
             "type": "string"
@@ -57,6 +61,22 @@
             "type": "string"
         },
         "members_previous_public_key": {
+            "defaultValue": null,
+            "type": "string"
+        },
+        "explore_public_key": {
+            "defaultValue": null,
+            "type": "string"
+        },
+        "explore_private_key": {
+            "defaultValue": null,
+            "type": "string"
+        },
+        "explore_next_private_key": {
+            "defaultValue": null,
+            "type": "string"
+        },
+        "explore_previous_public_key": {
             "defaultValue": null,
             "type": "string"
         },

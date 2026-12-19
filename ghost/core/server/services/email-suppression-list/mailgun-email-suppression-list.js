@@ -4,7 +4,27 @@ const { EmailBouncedEvent } = require('../email-service/events/email-bounced-eve
 const DomainEvents = require('@tryghost/domain-events');
 const logging = require('@tryghost/logging');
 const models = require('../../models');
+const { builder: f } = require('../../lib/filters');
 /** @import {IEmailSuppressionList} from './email-suppression-list' */
+
+const REPEATED_FAILURE_THRESHOLD = 3;
+const ENHANCED_STATUS_CODE = /(?:^|[^\d.])([245]\.\d{1,3}\.\d{1,3})(?![\d.])/;
+
+/**
+ * Mailgun only adds invalid recipients to its bounce list when it classifies
+ * the failure as a bounce, which leaves most rejected addresses unsuppressed.
+ *
+ * @param {{code: number, enhancedCode?: string | null, message?: string | null}} error
+ * @returns {boolean}
+ */
+function isUndeliverableAddress({ code, enhancedCode, message }) {
+  // Mailgun: the recipient domain has no MX records
+  if (code === 498) {
+    return true;
+  }
+  const status = enhancedCode || message?.match(ENHANCED_STATUS_CODE)?.[1];
+  return !!status && (status.startsWith('5.1.') || status === '5.2.1');
+}
 
 /**
  * @typedef {object} IMailgunAPIClient
@@ -40,7 +60,7 @@ class MailgunEmailSuppressionList {
     try {
       await this.Suppression.destroy({
         destroyBy: {
-          email: email,
+          email,
         },
       });
     } catch (err) {
@@ -72,7 +92,7 @@ class MailgunEmailSuppressionList {
   async getSuppressionData(email) {
     try {
       const model = await this.Suppression.findOne({
-        email: email,
+        email,
       });
 
       if (!model) {
@@ -94,9 +114,14 @@ class MailgunEmailSuppressionList {
       return [];
     }
 
+    const known = emails.filter((email) => typeof email === 'string' && email !== '');
+    if (known.length === 0) {
+      return emails.map(() => new EmailSuppressionData(false));
+    }
+
     try {
       const collection = await this.Suppression.findAll({
-        filter: `email:[${emails.map((email) => `'${email}'`).join(',')}]`,
+        filter: f.in('email', known),
       });
 
       return emails.map((email) => {
@@ -124,7 +149,8 @@ class MailgunEmailSuppressionList {
         if (!Number.isInteger(event.error?.code)) {
           return;
         }
-        if (event.error.code !== 607 && event.error.code !== 605) {
+        const suppressedByMailgun = event.error.code === 607 || event.error.code === 605;
+        if (!suppressedByMailgun && !(await this.isRepeatedlyUndeliverable(event))) {
           return;
         }
       }
@@ -132,7 +158,7 @@ class MailgunEmailSuppressionList {
         await this.Suppression.add({
           email: event.email,
           email_id: event.emailId,
-          reason: reason,
+          reason,
           created_at: event.timestamp,
         });
       } catch (err) {
@@ -151,7 +177,7 @@ class MailgunEmailSuppressionList {
           {
             emailAddress: event.email,
             emailId: event.emailId,
-            reason: reason,
+            reason,
           },
           event.timestamp,
         ),
@@ -159,6 +185,48 @@ class MailgunEmailSuppressionList {
     };
     DomainEvents.subscribe(EmailBouncedEvent, handleEvent('bounce'));
     DomainEvents.subscribe(SpamComplaintEvent, handleEvent('spam'));
+  }
+
+  /**
+   * @param {import('../email-service/events/email-bounced-event').EmailBouncedEvent} event
+   * @returns {Promise<boolean>}
+   */
+  async isRepeatedlyUndeliverable(event) {
+    if (!isUndeliverableAddress(event.error)) {
+      return false;
+    }
+
+    const latestFailures = await models.Base.knex('email_recipients')
+      .leftJoin('email_recipient_failures', function () {
+        this.on('email_recipient_failures.email_recipient_id', '=', 'email_recipients.id').andOnVal(
+          'email_recipient_failures.severity',
+          '=',
+          'permanent',
+        );
+      })
+      .where('email_recipients.member_id', event.memberId)
+      .where('email_recipients.member_email', event.email)
+      .whereNotNull('email_recipients.processed_at')
+      .orderBy('email_recipients.processed_at', 'desc')
+      .limit(REPEATED_FAILURE_THRESHOLD)
+      .select(
+        'email_recipient_failures.code',
+        'email_recipient_failures.enhanced_code',
+        'email_recipient_failures.message',
+      );
+
+    return (
+      latestFailures.length === REPEATED_FAILURE_THRESHOLD &&
+      latestFailures.every(
+        (failure) =>
+          failure.code !== null &&
+          isUndeliverableAddress({
+            code: failure.code,
+            enhancedCode: failure.enhanced_code,
+            message: failure.message,
+          }),
+      )
+    );
   }
 }
 

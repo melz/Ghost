@@ -1,4 +1,8 @@
 module.exports = {
+  get automations() {
+    return require('./automations');
+  },
+
   get db() {
     return require('./db');
   },
@@ -53,10 +57,6 @@ module.exports = {
 
   get webhooks() {
     return require('./webhooks');
-  },
-
-  get mentions() {
-    return require('./mentions');
   },
 
   get comments() {

@@ -4,6 +4,7 @@ import type { CheckoutService } from '../stripe-checkout-config';
 import { GiftBookshelfRepository } from './gift-bookshelf-repository';
 import { GiftDeliveryBookshelfRepository } from './gift-delivery-bookshelf-repository';
 import { GiftDeliveryService } from './gift-delivery-service';
+import { GiftBuyerService } from './gift-buyer-service';
 import { GiftService } from './gift-service';
 import { SignedFlushScheduler } from '../../adapters/scheduling/signed-flush-scheduler';
 import { GiftEmailService } from './gift-email-service';
@@ -44,8 +45,14 @@ export function init(options: GiftServiceInitOptions): void {
   } = require('../../models');
   const GiftCheckoutAdapter = require('./gift-checkout-adapter');
   const membersService = require('../members');
-  const tiersService = require('../tiers');
-  const staffService = require('../staff');
+  const tiers = require('../tiers').default;
+  // Boot builds gifts before tiers initializes, so gifts read the tiers API when they use it.
+  const tiersService = {
+    get api() {
+      return tiers.service.api;
+    },
+  };
+  const staffService = require('../staff').default;
   const DomainEvents = require('@tryghost/domain-events');
   const logging = require('@tryghost/logging');
   const { SubscriptionActivatedEvent } = require('../../../shared/events');
@@ -61,7 +68,7 @@ export function init(options: GiftServiceInitOptions): void {
   const settingsHelpers = require('../settings-helpers');
   const { formatAddressForDelivery } = require('../../lib/mail/format-address-for-delivery');
   const { blogIcon } = require('../../../server/lib/image');
-  const { t } = require('../i18n');
+  const { t } = require('../../../shared/i18n');
 
   const repository = new GiftBookshelfRepository({
     GiftModel,
@@ -87,6 +94,7 @@ export function init(options: GiftServiceInitOptions): void {
     getReplyToAddress: () => settingsHelpers.getMembersSupportAddress(),
     blogIcon,
     t,
+    getManageSecret: () => settingsHelpers.getMembersValidationKey() ?? null,
   });
   const giftDeliveryScheduler = new SignedFlushScheduler({
     apiUrl: options.apiUrl,
@@ -133,7 +141,7 @@ export function init(options: GiftServiceInitOptions): void {
     tiersService,
     giftEmailService,
     get staffServiceEmails() {
-      return staffService.api.emails;
+      return staffService.service.emails;
     },
     giftReminderScheduler,
     checkoutAdapter,
@@ -142,8 +150,21 @@ export function init(options: GiftServiceInitOptions): void {
 
   service = giftService;
   deliveryService = giftDeliveryService;
+  const buyerService = new GiftBuyerService({
+    giftRepository: repository,
+    giftDeliveryRepository: deliveryRepository,
+    tiersService,
+    giftDeliveryService,
+    settingsCache,
+    urlUtils,
+    logging,
+  });
   rescheduleDeliveriesOnBoot = Boolean(options.schedulerAdapter.rescheduleOnBoot);
-  controller = new GiftController({ service: giftService });
+  controller = new GiftController({
+    service: giftService,
+    buyerService,
+    getManageSecret: () => settingsHelpers.getMembersValidationKey() ?? null,
+  });
 
   DomainEvents.subscribe(
     SubscriptionActivatedEvent,

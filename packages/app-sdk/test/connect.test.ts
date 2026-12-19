@@ -10,6 +10,7 @@ import {
   settle,
   startContext,
 } from './fake-admin.ts';
+import { SDK_VERSION } from '../src/version.ts';
 
 type Sdk = typeof import('../src/index.ts');
 
@@ -90,7 +91,7 @@ describe('connect', () => {
     expect(parent.postMessage).toHaveBeenCalledWith(
       {
         type: HELLO_MESSAGE_TYPE,
-        sdk: 'private',
+        sdk: SDK_VERSION,
         document: expect.stringMatching(/^[0-9a-z]+-[0-9a-z]+$/),
       },
       '*',
@@ -109,8 +110,20 @@ describe('connect', () => {
     expect(ghost.user).toEqual(context.user);
     expect(ghost.theme).toEqual(context.theme);
     expect(ghost.session).toEqual({ revision: 3 });
+    expect(ghost.scopes).toEqual(context.scopes);
     expect(ghost.path.current).toBe('/episodes/12');
     expect(ghost.connected).toBe(true);
+  });
+
+  it('lists a scope this SDK doesn’t know, which a later Ghost may grant', async () => {
+    frame();
+    const fake = admin();
+    const connecting = sdk.connect();
+    fake.connect();
+    await fake.start(startContext({ scopes: ['post:browse', 'member:browse'] }));
+    const ghost = await connecting;
+
+    expect(ghost.scopes.includes('member:browse')).toBe(true);
   });
 
   it('sends the hello to the embedding origin when the browser exposes it', async () => {

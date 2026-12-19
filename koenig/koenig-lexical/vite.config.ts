@@ -1,4 +1,3 @@
-import 'dotenv/config';
 import mdx from '@mdx-js/rollup';
 import pkg from './package.json';
 import react from '@vitejs/plugin-react';
@@ -7,7 +6,13 @@ import {defineConfig, esmExternalRequirePlugin, loadEnv} from 'vite';
 import {resolve, dirname} from 'path';
 import {fileURLToPath} from 'url';
 import {createRequire} from 'node:module';
-import {sentryVitePlugin} from '@sentry/vite-plugin';
+import {existsSync} from 'node:fs';
+
+// Load .env into process.env for settings such as TIMEOUT below, which
+// loadEnv only returns when they start with VITE_.
+if (existsSync('.env')) {
+    process.loadEnvFile();
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -31,19 +36,6 @@ export default (function viteConfig({mode}) {
             skipDuplicateCheck: true
         })
     ];
-
-    // Keep sentryVitePlugin as the last plugin. Shipping builds only inject
-    // debug IDs; CI uploads the maps afterwards so Sentry can't block the build
-    if (process.env.IS_SHIPPING) {
-        plugins.push(
-            sentryVitePlugin({
-                sourcemaps: {disable: 'disable-upload'},
-                // Release injection breaks the build: CJS deps aren't transpiled yet when it runs
-                release: {inject: false},
-                telemetry: false
-            })
-        );
-    }
 
     return defineConfig({
         plugins,
@@ -77,23 +69,11 @@ export default (function viteConfig({mode}) {
             cssCodeSplit: true,
             lib: {
                 entry: resolve(__dirname, 'src/index.ts'),
-                name: pkg.name,
-                fileName(format) {
-                    if (format === 'umd') {
-                        return `${outputFileName}.umd.js`;
-                    }
-
-                    return `${outputFileName}.js`;
-                }
+                formats: ['es'],
+                fileName: () => `${outputFileName}.js`
             },
             rolldownOptions: {
                 output: {
-                    globals: {
-                        'react': 'React',
-                        'react/jsx-runtime': 'React',
-                        'react-dom': 'ReactDOM',
-                        'react-dom/client': 'ReactDOM'
-                    },
                     assetFileNames: (assetInfo) => {
                         // Vite 6 changed CSS output naming in lib mode from
                         // 'style.css' to deriving from the entry filename.

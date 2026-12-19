@@ -1,5 +1,4 @@
 const crypto = require('crypto');
-const DomainEvents = require('@tryghost/domain-events');
 const RedirectEvent = require('./redirect-event');
 const { LinkRedirect } = require('./link-redirect');
 
@@ -8,8 +7,9 @@ const { LinkRedirect } = require('./link-redirect');
  * @prop {(url: URL) => Promise<LinkRedirect|undefined>} getByURL
  * @prop {(automationActionRevisionId: string, url: URL) => Promise<LinkRedirect|undefined>} getByAutomationActionRevisionAndURL
  * @prop {({filter: string}) => Promise<LinkRedirect[]>} getAll
- * @prop {({filter: string}) => Promise<String[]>} getFilteredIds
+ * @prop {({filter: import('../../lib/filters').Condition}) => Promise<String[]>} getFilteredIds
  * @prop {(linkRedirect: LinkRedirect) => Promise<void>} save
+ * @prop {(model: object) => LinkRedirect} fromModel
  */
 
 // Placeholder pattern for member UUID in redirect destinations
@@ -26,6 +26,8 @@ const isUniqueConstraintError = (err) =>
 class LinkRedirectsService {
   /** @type ILinkRedirectRepository */
   #linkRedirectRepository;
+  /** @type {{dispatch: (event: object) => void}} */
+  #DomainEvents;
   /** @type URL */
   #baseURL;
 
@@ -35,11 +37,13 @@ class LinkRedirectsService {
   /**
    * @param {object} deps
    * @param {ILinkRedirectRepository} deps.linkRedirectRepository
+   * @param {{dispatch: (event: object) => void}} deps.DomainEvents
    * @param {object} deps.config
    * @param {URL} deps.config.baseURL
    */
   constructor(deps) {
     this.#linkRedirectRepository = deps.linkRedirectRepository;
+    this.#DomainEvents = deps.DomainEvents;
     if (!deps.config.baseURL.pathname.endsWith('/')) {
       this.#baseURL = new URL(deps.config.baseURL);
       this.#baseURL.pathname += '/';
@@ -70,6 +74,15 @@ class LinkRedirectsService {
    */
   async getFilteredIds(options) {
     return await this.#linkRedirectRepository.getFilteredIds(options);
+  }
+
+  /**
+   * Converts a redirect row into a LinkRedirect
+   * @param {object} model - Bookshelf Redirect model instance
+   * @returns {LinkRedirect}
+   */
+  fromModel(model) {
+    return this.#linkRedirectRepository.fromModel(model);
   }
 
   /**
@@ -160,7 +173,7 @@ class LinkRedirectsService {
           link,
         });
 
-        DomainEvents.dispatch(event);
+        this.#DomainEvents.dispatch(event);
       }
 
       // Substitute %%{uuid}%% placeholder if present in the destination URL

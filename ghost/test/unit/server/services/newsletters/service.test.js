@@ -9,9 +9,6 @@ const mail = require('../../../../../core/server/lib/mail');
 // Mocked utilities
 const urlUtils = require('../../../../utils/url-utils');
 const { mockManager } = require('../../../../utils/e2e-framework');
-const {
-  EmailAddressService,
-} = require('../../../../../core/server/services/email-address/email-address-service');
 const NewslettersService = require('../../../../../core/server/services/newsletters/newsletters-service');
 
 class TestTokenProvider {
@@ -44,28 +41,9 @@ describe('NewslettersService', function () {
       singleUseTokenProvider: tokenProvider,
       urlUtils: urlUtils.stubUrlUtilsFromConfig(),
       limitService,
-      emailAddressService: {
-        service: new EmailAddressService({
-          getManagedEmailEnabled: () => {
-            return false;
-          },
-          getSendingDomain: () => {
-            return null;
-          },
-          getDefaultEmail: () => {
-            return {
-              address: 'default@example.com',
-            };
-          },
-          isValidEmailAddress: () => {
-            return true;
-          },
-          labs: {
-            isSet() {
-              return false;
-            },
-          },
-        }),
+      // A self-hosted site's policy: every valid address is allowed without verification.
+      senderPolicy: {
+        validate: () => ({ allowed: true, verificationEmailRequired: false }),
       },
     });
   });
@@ -257,11 +235,13 @@ describe('NewslettersService', function () {
     });
 
     it('rejects if called with no data', async function () {
-      await assert.rejects(newsletterService.add(), { name: 'TypeError' });
+      await assert.rejects(newsletterService.edit(undefined, { id: 'test' }), {
+        name: 'TypeError',
+      });
       sinon.assert.notCalled(editStub);
     });
 
-    it('will attempt to add empty object without verification', async function () {
+    it('will attempt to edit empty object without verification', async function () {
       const result = await newsletterService.edit({}, { id: 'test' });
 
       assert.equal(result.meta, undefined); // meta property has not been added

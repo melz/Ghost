@@ -30,13 +30,14 @@ const messages = {
 // Admin no longer reads selfServeArchives or admin7EditorImprovements; they stay
 // enabled for older Admin builds during independent deployments.
 const GA_FEATURES = [
-  'automationsArchive',
-  'automationsPerTier',
   'selfServeArchives',
   'admin7EditorImprovements',
-  'editorReact',
-  'billingReact',
-  'stripeCheckoutDesign',
+  'inAppSupport',
+  'memberSegments',
+  'automationsLeadMagnets',
+  'editorPresencePolling',
+  'editorPresence',
+  'editorLeaseV2',
 ];
 
 // These features are considered publicly available and can be enabled/disabled by users
@@ -51,22 +52,27 @@ const PUBLIC_BETA_FEATURES = [
 // Which is only visible if the developer experiments flag is enabled
 const PRIVATE_FEATURES = [
   'automations',
-  'automationsLifecycleTriggers',
+  'automationsSegments',
   'stripeAutomaticTax',
   'importMemberTier',
   'csvContentImporter',
   'admin7Design',
+  'admin7Mobile',
   'admin7CustomizeFromViewSite',
   'emailUniqueid',
   'themeTranslation',
   'pictureImageFormats',
   'getHelperDeduplication',
-  'membersCustomFields',
-  'stripeCheckoutCollection',
   'paywallImprovements',
   'machinePayments',
   'apps',
+  'oauthBridge',
+  'settingsGroupedNav',
 ];
+
+// Never served, whatever sets them, and never registered again. Admin builds older than
+// `editorLeaseV2` read `editorLease`; the oldest read it live and run a lease that discards typing.
+const RETIRED_FEATURES = ['editorLease'];
 
 module.exports.GA_KEYS = [...GA_FEATURES];
 module.exports.WRITABLE_KEYS_ALLOWLIST = [...PUBLIC_BETA_FEATURES, ...PRIVATE_FEATURES];
@@ -89,6 +95,10 @@ module.exports.getAll = () => {
   const labsConfig = config.get('labs') || {};
   Object.keys(labsConfig).forEach((key) => {
     labs[key] = labsConfig[key];
+  });
+
+  RETIRED_FEATURES.forEach((key) => {
+    delete labs[key];
   });
 
   labs.members = settingsCache.get('members_signup_access') !== 'none';
@@ -148,7 +158,7 @@ module.exports.enabledHelper = function enabledHelper(options, callback) {
 
   const { SafeString } = require('express-hbs');
   const errString = new SafeString(
-    `<script>console.error("${_.values(errDetails).join(' ')}");</script>`,
+    `<script>console.error("${Object.values(errDetails).join(' ')}");</script>`,
   );
 
   return errString;

@@ -1,6 +1,5 @@
 const LinkClickRepository = require('./link-click-repository');
 const PostLinkRepository = require('./post-link-repository');
-const errors = require('@tryghost/errors');
 const urlUtils = require('../../../shared/url-utils').default;
 
 class LinkTrackingServiceWrapper {
@@ -33,12 +32,8 @@ class LinkTrackingServiceWrapper {
   }
 
   async #initialise() {
-    const linkRedirection = require('../link-redirection');
-    if (!linkRedirection.service) {
-      throw new errors.InternalServerError({
-        message: 'LinkRedirectionService should be initialised before LinkTrackingService',
-      });
-    }
+    // Reading the service before boot has initialized it throws the root's readiness error
+    const linkRedirectService = require('../link-redirection').default.service;
 
     // Wire up all the dependencies
     const models = require('../../models');
@@ -49,18 +44,18 @@ class LinkTrackingServiceWrapper {
 
     const postLinkRepository = new PostLinkRepository({
       LinkRedirect: models.Redirect,
-      linkRedirectRepository: linkRedirection.linkRedirectRepository,
+      linkRedirectService,
     });
 
     const linkClickRepository = new LinkClickRepository({
       MemberLinkClickEventModel: models.MemberClickEvent,
       Member: models.Member,
-      MemberLinkClickEvent: MemberLinkClickEvent,
+      MemberLinkClickEvent,
       DomainEvents,
     });
 
     const service = new LinkClickTrackingService({
-      linkRedirectService: linkRedirection.service,
+      linkRedirectService,
       linkClickRepository,
       postLinkRepository,
       DomainEvents,

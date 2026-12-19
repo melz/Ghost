@@ -1,18 +1,49 @@
+const { randomUUID } = require('node:crypto');
 const validator = require('@tryghost/validator');
 const ObjectId = require('bson-objectid').default;
 const ghostBookshelf = require('./base');
 const baseUtils = require('./base/utils');
-const { limitService } = require('../services/limits');
+const { getLimitService } = require('../../legacy-registry/limits');
 const tpl = require('@tryghost/tpl');
 const errors = require('@tryghost/errors');
 const security = require('@tryghost/security');
 const { validatePassword } = require('../lib/validate-password');
 const { generatePassword } = require('../lib/generate-password');
+const {
+  PASSWORD_PLACEHOLDER,
+  readPasswordHash,
+  writePasswordHash,
+} = require('../auth/better-auth/credential-password');
+const { countsPublishedPostsOnly } = require('../auth/policy/post-counts');
 const urlUtils = require('../../shared/url-utils').default;
-const { setIsRoles } = require('./role-utils');
-const activeStates = ['active', 'warn-1', 'warn-2', 'warn-3', 'warn-4'];
-const ASSIGNABLE_ROLES = ['Administrator', 'Super Editor', 'Editor', 'Author', 'Contributor'];
+const { ACTIVE_STAFF_STATUSES: activeStates } = require('../../shared/staff-status');
+const { ASSIGNABLE_ROLES, setIsRoles } = require('./role-utils');
+const { builder: f } = require('../lib/filters');
 const DEFAULT_ACCESSIBILITY_PREFERENCES = JSON.stringify({ nightShift: 'system' });
+
+const EMAIL_ALERT_NOTIFICATIONS = new Map([
+  ['free-signup', 'free_member_signup_notification'],
+  ['paid-started', 'paid_subscription_started_notification'],
+  ['paid-canceled', 'paid_subscription_canceled_notification'],
+  ['mention-received', 'mention_notifications'],
+  ['milestone-received', 'milestone_notifications'],
+  ['donation', 'donation_notifications'],
+  ['recommendation-received', 'recommendation_notifications'],
+  ['gift-subscriptions', 'gift_subscription_notifications'],
+]);
+
+/**
+ * The hash goes to the credential row (written in onSaved) and
+ * `users.password` keeps the placeholder (plan §4.5).
+ * A patch save writes `attrs`, not the model's attributes.
+ */
+function moveHashToCredentialAccount(model, attrs, hash) {
+  model._credentialHash = hash;
+  model.set('password', PASSWORD_PLACEHOLDER);
+  if (attrs) {
+    attrs.password = PASSWORD_PLACEHOLDER;
+  }
+}
 
 const messages = {
   valueCannotBeBlank: 'Value in [{tableName}.{columnKey}] cannot be blank.',
@@ -30,6 +61,7 @@ const messages = {
   cannotChangeOwnRole: 'You cannot change your own role.',
   cannotChangeOwnersRole: "Cannot change Owner's role",
   noUserWithEnteredEmailAddr: 'There is no user with that email address.',
+  incorrectCredentials: 'Your email or password is incorrect.',
   accountSuspended: 'Your account was suspended.',
   passwordRequiredForOperation: 'Password is required for this operation',
   incorrectPassword: 'Your password is incorrect.',
@@ -53,7 +85,19 @@ const messages = {
  */
 const inactiveStates = ['inactive', 'locked'];
 
-const allStates = activeStates.concat(inactiveStates);
+/** The one sign-in failure for an unknown email or a missing or wrong password, as in Better Auth. */
+const incorrectCredentialsError = () =>
+  new errors.ValidationError({ message: tpl(messages.incorrectCredentials) });
+
+let dummyHash;
+/** A bcrypt hash of a random password, hashed once at the configured cost. */
+const getDummyHash = () => {
+  dummyHash ??= security.password.hash(randomUUID()).catch((err) => {
+    dummyHash = undefined;
+    throw err;
+  });
+  return dummyHash;
+};
 
 const User = ghostBookshelf.Model.extend(
   {
@@ -203,7 +247,12 @@ const User = ghostBookshelf.Model.extend(
      * suspended-signin path — but their password is still rotated so a
      * compromised credential cannot survive a future unsuspend.
      */
-    lock: function lock(options) {
+    lock: function lock(options = {}) {
+      // The credential row is written with the user, in one transaction
+      if (!options.transacting) {
+        return ghostBookshelf.transaction((transacting) => this.lock({ ...options, transacting }));
+      }
+
       const update = {
         password: generatePassword(this.get('email') || ''),
       };
@@ -273,7 +322,7 @@ const User = ghostBookshelf.Model.extend(
               transacting: options.transacting,
               shortSlug: !self.get('slug'),
             }).then(function then(slug) {
-              self.set({ slug: slug });
+              self.set({ slug });
             });
           })(),
         );
@@ -298,6 +347,7 @@ const User = ghostBookshelf.Model.extend(
         // and won't re-hash or overwrite it.
         // In case the password is not bcrypt hashed we fall back to the standard behavior.
         if (options.importPersistUser && this.get('password').match(/^\$2[ayb]\$.{56}$/i)) {
+          moveHashToCredentialAccount(self, attr, self.get('password'));
           return;
         }
 
@@ -326,12 +376,28 @@ const User = ghostBookshelf.Model.extend(
           (function hashPassword() {
             return security.password.hash(self.get('password')).then(function (hash) {
               self.set('password', hash);
+              moveHashToCredentialAccount(self, attr, hash);
             });
           })(),
         );
       }
 
       return Promise.all(tasks);
+    },
+
+    // After the write: a new user's credential row references users.id
+    onSaved: function onSaved(model, options) {
+      const result = ghostBookshelf.Model.prototype.onSaved.apply(this, arguments);
+      const hash = model._credentialHash;
+
+      if (!hash) {
+        return result;
+      }
+
+      delete model._credentialHash;
+      return writePasswordHash(options.transacting || ghostBookshelf.knex, model.id, hash, {
+        isNew: options.method === 'insert',
+      });
     },
 
     toJSON: function toJSON(unfilteredOptions) {
@@ -371,55 +437,6 @@ const User = ghostBookshelf.Model.extend(
     hasLoggedIn: function hasLoggedIn() {
       return Boolean(this.get('last_seen'));
     },
-
-    enforcedFilters: function enforcedFilters(options) {
-      if (options.context && options.context.internal) {
-        return null;
-      }
-
-      return options.context && options.context.public
-        ? 'status:[' + allStates.join(',') + ']'
-        : null;
-    },
-
-    defaultFilters: function defaultFilters(options) {
-      if (options.context && options.context.internal) {
-        return null;
-      }
-
-      return options.context && options.context.public
-        ? null
-        : 'status:[' + allStates.join(',') + ']';
-    },
-
-    /**
-     * You can pass an extra `status=VALUES` field.
-     * Long-Term: We should deprecate these short cuts and force users to use the filter param.
-     */
-    extraFilters: function extraFilters(options) {
-      if (!options.status) {
-        return null;
-      }
-
-      let filter = null;
-
-      // CASE: Check if the incoming status value is valid, otherwise fallback to "active"
-      if (options.status !== 'all') {
-        options.status = allStates.indexOf(options.status) > -1 ? options.status : 'active';
-      }
-
-      if (options.status === 'active') {
-        filter = `status:[${activeStates}]`;
-      } else if (options.status === 'all') {
-        filter = `status:[${allStates}]`;
-      } else {
-        filter = `status:${options.status}`;
-      }
-
-      delete options.status;
-
-      return filter;
-    },
   },
   {
     orderDefaultOptions: function orderDefaultOptions() {
@@ -445,7 +462,6 @@ const User = ghostBookshelf.Model.extend(
         setup: ['id'],
         edit: ['withRelated', 'importPersistUser'],
         add: ['importPersistUser'],
-        findPage: ['status'],
         findAll: ['filter'],
       };
 
@@ -475,7 +491,8 @@ const User = ghostBookshelf.Model.extend(
               .whereRaw('posts_authors.author_id = users.id')
               .as('count__posts');
 
-            if (options.context && options.context.public) {
+            const { context } = options;
+            if (context && (context.public || countsPublishedPostsOnly(context.principal))) {
               // @TODO use the filter behavior for posts
               qb.andWhere('posts.type', '=', 'post');
               qb.andWhere('posts.status', '=', 'published');
@@ -533,7 +550,7 @@ const User = ghostBookshelf.Model.extend(
       if (status === 'active') {
         query.query('whereIn', 'status', activeStates);
       } else if (status !== 'all') {
-        query.query('where', { status: status });
+        query.query('where', { status });
       }
 
       return query.fetch(options);
@@ -548,24 +565,10 @@ const User = ghostBookshelf.Model.extend(
     getEmailAlertUsers(type, options) {
       options = options || {};
 
-      let filter = 'status:active';
-      if (type === 'free-signup') {
-        filter += '+free_member_signup_notification:true';
-      } else if (type === 'paid-started') {
-        filter += '+paid_subscription_started_notification:true';
-      } else if (type === 'paid-canceled') {
-        filter += '+paid_subscription_canceled_notification:true';
-      } else if (type === 'mention-received') {
-        filter += '+mention_notifications:true';
-      } else if (type === 'milestone-received') {
-        filter += '+milestone_notifications:true';
-      } else if (type === 'donation') {
-        filter += '+donation_notifications:true';
-      } else if (type === 'recommendation-received') {
-        filter += '+recommendation_notifications:true';
-      } else if (type === 'gift-subscriptions') {
-        filter += '+gift_subscription_notifications:true';
-      }
+      const notification = EMAIL_ALERT_NOTIFICATIONS.get(type);
+      const filter = notification
+        ? f.and(f.eq('status', 'active'), f.eq(notification, true))
+        : f.eq('status', 'active');
       const updatedOptions = Object.assign({}, options, { filter, withRelated: ['roles'] });
       return this.findAll(updatedOptions).then((users) => {
         return users.toJSON().filter((user) => {
@@ -587,6 +590,13 @@ const User = ghostBookshelf.Model.extend(
     edit: async function edit(data, unfilteredOptions) {
       const options = this.filterOptions(unfilteredOptions, 'edit');
       const self = this;
+
+      // The credential row is written with the user, in one transaction
+      if (data.password && !options.transacting) {
+        return ghostBookshelf.transaction((transacting) => {
+          return self.edit(data, { ...unfilteredOptions, transacting });
+        });
+      }
 
       if (data.roles && data.roles.length > 1) {
         throw new errors.ValidationError({
@@ -610,20 +620,21 @@ const User = ghostBookshelf.Model.extend(
       }
 
       const roleId = data.roles[0].id || data.roles[0];
-      const roles = await user.roles().fetch();
+      // Role changes join the edit's transaction, if any
+      const roles = await user.roles().fetch({ transacting: options.transacting });
       let roleToAssign;
 
       if (roles.models[0].id !== roleId) {
         if (ASSIGNABLE_ROLES.includes(roleId)) {
           if (roles.models[0].get('name') !== roleId) {
-            roleToAssign = await ghostBookshelf.model('Role').findOne({
-              name: roleId,
-            });
+            roleToAssign = await ghostBookshelf
+              .model('Role')
+              .findOne({ name: roleId }, { transacting: options.transacting });
           }
         } else if (ObjectId.isValid(roleId)) {
-          roleToAssign = await ghostBookshelf.model('Role').findOne({
-            id: roleId,
-          });
+          roleToAssign = await ghostBookshelf
+            .model('Role')
+            .findOne({ id: roleId }, { transacting: options.transacting });
         } else {
           throw new errors.ValidationError({
             message: tpl(messages.invalidRoleValue.message),
@@ -639,7 +650,9 @@ const User = ghostBookshelf.Model.extend(
         });
       } else if (roleToAssign) {
         // assign all other roles
-        await user.roles().updatePivot({ role_id: roleToAssign.id });
+        await user
+          .roles()
+          .updatePivot({ role_id: roleToAssign.id }, { transacting: options.transacting });
       }
 
       options.status = 'all';
@@ -664,6 +677,13 @@ const User = ghostBookshelf.Model.extend(
     add: function add(dataToClone, unfilteredOptions) {
       const options = this.filterOptions(unfilteredOptions, 'add');
       const self = this;
+
+      // Every new user has a password, from the data or the defaults
+      if (!options.transacting) {
+        return ghostBookshelf.transaction((transacting) => {
+          return self.add(dataToClone, { ...unfilteredOptions, transacting });
+        });
+      }
       const data = JSON.parse(JSON.stringify(dataToClone));
       let userData = this.filterData(data);
       let roles;
@@ -699,8 +719,68 @@ const User = ghostBookshelf.Model.extend(
         userData.accessibility = DEFAULT_ACCESSIBILITY_PREFERENCES;
       }
 
-      return ghostBookshelf.Model.add
-        .call(self, userData, options)
+      /**
+       * Resolve a role given by name, by id or by object ({id}, {role_id},
+       * {name} or a Role model) to the role id to attach.
+       */
+      async function resolveRole(role) {
+        const Role = ghostBookshelf.model('Role');
+        const roleOptions = { transacting: options.transacting };
+        let roleId = null;
+        let roleModel = null;
+
+        if (typeof role === 'string') {
+          roleModel = await Role.findOne({ name: role }, roleOptions);
+
+          if (!roleModel && ObjectId.isValid(role)) {
+            roleId = role;
+          }
+        } else if (role && typeof role === 'object') {
+          roleId = role.id || role.role_id;
+
+          if (!roleId && role.name) {
+            roleModel = await Role.findOne({ name: role.name }, roleOptions);
+          }
+        }
+
+        if (roleId) {
+          roleModel = await Role.findOne({ id: roleId }, roleOptions);
+
+          // Preserve the existing behaviour of attaching role ids as given
+          if (!roleModel) {
+            return roleId;
+          }
+        }
+
+        if (!roleModel) {
+          throw new errors.ValidationError({
+            message: tpl(messages.invalidRoleValue.message),
+            context: tpl(messages.invalidRoleValue.context),
+            help: tpl(messages.invalidRoleValue.help),
+          });
+        }
+
+        // The Owner role is only ever assigned via fixtures or ownership transfer
+        if (roleModel.get('name') === 'Owner') {
+          throw new errors.ValidationError({
+            message: tpl(messages.methodDoesNotSupportOwnerRole),
+          });
+        }
+
+        return roleModel.id;
+      }
+
+      // CASE: it is possible to add roles by name, by id or by object.
+      // Resolve them before inserting the user so an invalid role never leaves a user behind.
+      const resolveRoles = roles
+        ? Promise.all([].concat(roles).map(resolveRole))
+        : Promise.resolve();
+
+      return resolveRoles
+        .then(function (resolvedRoles) {
+          roles = resolvedRoles;
+          return ghostBookshelf.Model.add.call(self, userData, options);
+        })
         .then(function then(addedUser) {
           // Assign the userData to our created user so we can pass it back
           userData = addedUser;
@@ -713,29 +793,7 @@ const User = ghostBookshelf.Model.extend(
           return Promise.resolve(roles);
         })
         .then(function (_roles) {
-          roles = _roles;
-
-          // CASE: it is possible to add roles by name, by id or by object
-          if (typeof roles[0] === 'string' && !ObjectId.isValid(roles[0])) {
-            const rolePromises = roles.map((roleName) => {
-              return ghostBookshelf.model('Role').findOne(
-                {
-                  name: roleName,
-                },
-                options,
-              );
-            });
-            return Promise.all(rolePromises).then((roleModels) => {
-              roles = roleModels.map((roleModel) => {
-                return roleModel.id;
-              });
-            });
-          }
-
-          return Promise.resolve();
-        })
-        .then(function () {
-          return baseUtils.attach(User, userData.id, 'roles', roles, options);
+          return baseUtils.attach(User, userData.id, 'roles', _roles, options);
         })
         .then(function then() {
           // find and return the added user
@@ -927,12 +985,12 @@ const User = ghostBookshelf.Model.extend(
 
       // If we have a staff user limit & the staff user is being unsuspended (don't count contributors)
       if (
-        limitService.isLimited('staff') &&
+        getLimitService().isLimited('staff') &&
         action === 'edit' &&
         isUnsuspending &&
         !userModel.hasRole('Contributor')
       ) {
-        await limitService.errorIfWouldGoOverLimit('staff');
+        await getLimitService().errorIfWouldGoOverLimit('staff');
       }
 
       if (action === 'edit') {
@@ -996,14 +1054,14 @@ const User = ghostBookshelf.Model.extend(
         }
 
         if (
-          limitService.isLimited('staff') &&
+          getLimitService().isLimited('staff') &&
           userModel.hasRole('Contributor') &&
           role.name !== 'Contributor'
         ) {
           // CASE: if your site is limited to a certain number of staff users
           // Trying to change the role of a contributor, who doesn't count towards the limit, to any other role requires a limit check
           // To check if it's OK to add one more staff user
-          await limitService.errorIfWouldGoOverLimit('staff');
+          await getLimitService().errorIfWouldGoOverLimit('staff');
         }
 
         return User.getOwnerUser().then((owner) => {
@@ -1041,7 +1099,7 @@ const User = ghostBookshelf.Model.extend(
             // models index, which requires this file. Loaded top-down from the index
             // that resolves, but loaded from this file first it leaves `User`
             // undefined while author.js extends it.
-            const permissions = require('../services/permissions');
+            const permissions = require('../auth/permissions');
 
             return permissions
               .canThis(context)
@@ -1082,51 +1140,53 @@ const User = ghostBookshelf.Model.extend(
       );
     },
 
-    // Finds the user by email, and checks the password
-    // @TODO: shorten this function and rename...
-    check: function check(object) {
-      const self = this;
+    /**
+     * Finds the user by email and checks the password. An unknown email, a
+     * missing or wrong password, and a user without a password all fail with
+     * the same error after the same bcrypt work, so sign-in can't tell
+     * whether an address belongs to a staff user. A locked or suspended
+     * status is only revealed once the password matches, as in Better Auth's
+     * sign-in.
+     */
+    check: async function check(object) {
+      const user = await this.getByEmail(object.email).catch((err) => {
+        if (err.message === 'NotFound' || err.message === 'EmptyResponse') {
+          return null;
+        }
+        throw err;
+      });
 
-      return this.getByEmail(object.email)
-        .then((user) => {
-          if (!user) {
-            throw new errors.NotFoundError({
-              message: tpl(messages.noUserWithEnteredEmailAddr),
-            });
-          }
+      const storedHash = user ? await readPasswordHash(ghostBookshelf.knex, { id: user.id }) : null;
+      // A real bcrypt hash, so an unknown user costs the same compare as a known one
+      const hash =
+        storedHash && storedHash !== PASSWORD_PLACEHOLDER ? storedHash : await getDummyHash();
 
-          if (user.isLocked()) {
-            throw new errors.PasswordResetRequiredError();
-          }
+      try {
+        await this.isPasswordCorrect({ plainPassword: object.password, hashedPassword: hash });
+      } catch (err) {
+        if (err instanceof errors.ValidationError) {
+          throw incorrectCredentialsError();
+        }
+        throw err;
+      }
 
-          if (user.isInactive()) {
-            throw new errors.NoPermissionError({
-              message: tpl(messages.accountSuspended),
-            });
-          }
+      if (!user || hash !== storedHash) {
+        throw incorrectCredentialsError();
+      }
 
-          return self
-            .isPasswordCorrect({
-              plainPassword: object.password,
-              hashedPassword: user.get('password'),
-            })
-            .then(() => {
-              return user.updateLastSeen();
-            })
-            .then(() => {
-              user.set({ status: 'active' });
-              return user.save();
-            });
-        })
-        .catch((err) => {
-          if (err.message === 'NotFound' || err.message === 'EmptyResponse') {
-            throw new errors.NotFoundError({
-              message: tpl(messages.noUserWithEnteredEmailAddr),
-            });
-          }
+      if (user.isLocked()) {
+        throw new errors.PasswordResetRequiredError();
+      }
 
-          throw err;
+      if (user.isInactive()) {
+        throw new errors.NoPermissionError({
+          message: tpl(messages.accountSuspended),
         });
+      }
+
+      await user.updateLastSeen();
+      user.set({ status: 'active' });
+      return user.save();
     },
 
     isPasswordCorrect: function isPasswordCorrect(object) {
@@ -1164,6 +1224,12 @@ const User = ghostBookshelf.Model.extend(
      */
     changePassword: async function changePassword(object, unfilteredOptions) {
       const options = this.filterOptions(unfilteredOptions, 'changePassword');
+
+      if (!options.transacting) {
+        return ghostBookshelf.transaction((transacting) => {
+          return this.changePassword(object, { ...unfilteredOptions, transacting });
+        });
+      }
       const newPassword = object.newPassword;
       const userId = object.user_id;
       const oldPassword = object.oldPassword;
@@ -1177,7 +1243,9 @@ const User = ghostBookshelf.Model.extend(
       if (isLoggedInUser) {
         await this.isPasswordCorrect({
           plainPassword: oldPassword,
-          hashedPassword: user.get('password'),
+          hashedPassword: await readPasswordHash(options.transacting || ghostBookshelf.knex, {
+            id: user.id,
+          }),
         });
       }
 
@@ -1191,6 +1259,8 @@ const User = ghostBookshelf.Model.extend(
       for (const session of sessions) {
         await session.destroy(options);
       }
+      // Under legacy too, so a later switch to better-auth can't revive them
+      await options.transacting('user_sessions').where({ user_id: userId }).del();
 
       return updatedUser;
     },
@@ -1293,7 +1363,8 @@ const User = ghostBookshelf.Model.extend(
           }
         });
     },
-    inactiveStates: inactiveStates,
+    activeStates,
+    inactiveStates,
   },
 );
 

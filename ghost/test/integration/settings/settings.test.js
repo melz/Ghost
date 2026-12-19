@@ -21,6 +21,7 @@ describe('Settings', function () {
 
   // Allowlist: Only this list needs updating when a core setting is added/removed/renamed
   const coreSettingKeys = [
+    'invite_emails_limit_usage',
     'last_mentions_report_email_timestamp',
     'db_hash',
     'next_update_check',
@@ -36,6 +37,10 @@ describe('Settings', function () {
     'members_private_key',
     'members_next_private_key',
     'members_previous_public_key',
+    'explore_public_key',
+    'explore_private_key',
+    'explore_next_private_key',
+    'explore_previous_public_key',
     'members_email_auth_secret',
     'members_stripe_webhook_id',
     'members_stripe_webhook_secret',

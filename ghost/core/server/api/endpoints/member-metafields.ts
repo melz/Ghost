@@ -1,14 +1,13 @@
 import type { Controller, Frame } from '@tryghost/api-framework';
-import { ADMIN, actingContext, definitions } from '../../services/members-metafields';
-import { assertDefinable } from '../../services/members-metafields/namespaces';
+import { actingContext } from '../../lib/actor';
+import type { Condition } from '../../lib/filters';
+import { booted, requesterOf, changedForMembers } from '../../services/members-metafields';
 import { fieldRoute, namespaceRoute } from '../../services/members-metafields/serializers';
-
-const permissionsService = require('../../services/permissions');
 
 interface MemberMetafieldOptions {
   namespace: string;
   key: string;
-  filter?: string;
+  filter?: Condition;
   context: unknown;
   [key: string]: unknown;
 }
@@ -27,27 +26,18 @@ type WriteFrame = Frame<{
 
 // Reading a definition needs no permission. A definition says only that the site collects
 // a shoe size, and every signed-in member is already shown the whole list, so there is
-// nothing here to keep from staff. Defining one is the publisher's own, and with
-// `permissions: true` the framework would check against the Bookshelf model named after
-// the resource — these fields have no Bookshelf model, so each writing handler asks the
-// permissions service directly.
-function canThis(frame: ReadFrame) {
-  return permissionsService.canThis(frame.options.context);
-}
+// nothing here to keep from staff.
 
 /**
- * Settle the namespace before the caller.
- *
- * Which namespace is being written to decides whose authority applies, so it is resolved
- * first; only once the publisher turns out to own it does a staff role become the
- * question. The other order answers a request to define a field somewhere nobody owns
- * with "you lack a permission", which sends the caller after a permission that would not
- * have helped.
+ * Managing definitions takes the custom fields permission, checked the standard way, whichever
+ * namespace the route names. Whether the party the request speaks for may manage that namespace is
+ * the namespace's owner's to say, which the definitions service decides once the permission
+ * allows the request, so a role without it learns nothing about which namespaces exist.
  */
-async function canDefine(frame: ReadFrame, action: (frame: ReadFrame) => Promise<unknown>) {
-  assertDefinable(namespaceRoute(frame.options).namespace);
-  return action(frame);
-}
+const managing = (method: 'add' | 'edit' | 'destroy') => ({
+  docName: 'member_custom_field',
+  method,
+});
 
 const noCacheInvalidation = { cacheInvalidate: false };
 
@@ -60,9 +50,9 @@ const controller = {
     validation: { options: { namespace: { required: true } } },
     permissions: false,
     query(frame: ReadFrame) {
-      return definitions!.browse(
+      return booted().definitions.browse(
         { ...namespaceRoute(frame.options), filter: frame.options.filter },
-        ADMIN,
+        requesterOf(frame.options.context),
       );
     },
   },
@@ -74,7 +64,22 @@ const controller = {
     permissions: false,
     query(frame: ReadFrame) {
       const { namespace, key } = fieldRoute(frame.options);
-      return definitions!.read(namespace, key, ADMIN);
+      return booted().definitions.read(namespace, key, requesterOf(frame.options.context));
+    },
+  },
+
+  // Reading the values members hold needs the permission to browse members, because the values
+  // say something about the members who hold them.
+  browseValues: {
+    headers: noCacheInvalidation,
+    options: ['namespace', 'key'],
+    validation: { options: { namespace: { required: true }, key: { required: true } } },
+    permissions: { docName: 'member', method: 'browse' },
+    query(frame: ReadFrame) {
+      return booted().values.heldValues(
+        fieldRoute(frame.options),
+        requesterOf(frame.options.context),
+      );
     },
   },
 
@@ -83,11 +88,10 @@ const controller = {
     headers: noCacheInvalidation,
     options: ['namespace'],
     validation: { options: { namespace: { required: true } } },
-    permissions(frame: WriteFrame) {
-      return canDefine(frame, (f) => canThis(f).add.member_custom_field());
-    },
+    permissions: managing('add'),
     query(frame: WriteFrame) {
-      return definitions!.add(
+      return booted().definitions.add(
+        requesterOf(frame.options.context),
         actingContext(frame.options.context),
         namespaceRoute(frame.options).namespace,
         frame.data.members_metafields,
@@ -99,11 +103,10 @@ const controller = {
     headers: noCacheInvalidation,
     options: ['namespace'],
     validation: { options: { namespace: { required: true } } },
-    permissions(frame: WriteFrame) {
-      return canDefine(frame, (f) => canThis(f).edit.member_custom_field());
-    },
+    permissions: managing('edit'),
     query(frame: WriteFrame) {
-      return definitions!.reorder(
+      return booted().definitions.reorder(
+        requesterOf(frame.options.context),
         actingContext(frame.options.context),
         namespaceRoute(frame.options).namespace,
         frame.data.members_metafields,
@@ -115,17 +118,25 @@ const controller = {
     headers: noCacheInvalidation,
     options: ['namespace', 'key'],
     validation: { options: { namespace: { required: true }, key: { required: true } } },
-    permissions(frame: WriteFrame) {
-      return canDefine(frame, (f) => canThis(f).edit.member_custom_field(f.options.key));
-    },
-    query(frame: WriteFrame) {
-      const { namespace, key } = fieldRoute(frame.options);
-      return definitions!.edit(
+    permissions: managing('edit'),
+    async query(frame: WriteFrame) {
+      const field = fieldRoute(frame.options);
+      const edited = await booted().definitions.edit(
+        requesterOf(frame.options.context),
         actingContext(frame.options.context),
-        namespace,
-        key,
+        field.namespace,
+        field.key,
         frame.data.members_metafields[0],
       );
+      // Tiers list to anyone the field a port writes into while members can read it, so the site's
+      // cache is cleared when an edit starts or stops that for a field a port writes into.
+      if (
+        changedForMembers(booted().namespaces, edited) &&
+        (await booted().bindings.isBound(field))
+      ) {
+        frame.setHeader('X-Cache-Invalidate', '/*');
+      }
+      return edited.next;
     },
   },
 
@@ -134,18 +145,28 @@ const controller = {
     headers: noCacheInvalidation,
     options: ['namespace', 'key'],
     validation: { options: { namespace: { required: true }, key: { required: true } } },
-    permissions(frame: WriteFrame) {
-      return canDefine(frame, (f) => canThis(f).destroy.member_custom_field(f.options.key));
-    },
+    permissions: managing('destroy'),
     async query(frame: WriteFrame) {
-      const { namespace, key } = fieldRoute(frame.options);
-      await definitions!.destroy(actingContext(frame.options.context), namespace, key);
+      const field = fieldRoute(frame.options);
+      // Deleting a field deletes its bindings, and tiers list to anyone a requirement only while
+      // each of its ports is bound, so the site's cache is cleared when a port writes into it.
+      // Checked before the delete takes the bindings with it.
+      if (await booted().bindings.isBound(field)) {
+        frame.setHeader('X-Cache-Invalidate', '/*');
+      }
+      await booted().definitions.destroy(
+        requesterOf(frame.options.context),
+        actingContext(frame.options.context),
+        field.namespace,
+        field.key,
+      );
       return null;
     },
   },
 } satisfies Controller<{
   browse: ReadFrame;
   read: ReadFrame;
+  browseValues: ReadFrame;
   add: WriteFrame;
   reorder: WriteFrame;
   edit: WriteFrame;

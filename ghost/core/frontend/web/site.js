@@ -6,7 +6,7 @@ const { MemberPageViewEvent } = require('../../shared/events');
 
 // App requires
 const config = require('../../shared/config');
-const adapterManager = require('../../server/services/adapter-manager').default;
+const adapterManager = require('../../legacy-registry/adapter-manager').getAdapterManager();
 const urlUtils = require('../../shared/url-utils').default;
 const sitemapHandler = require('../services/sitemap/handler');
 const serveFavicon = require('./routers/serve-favicon');
@@ -15,7 +15,7 @@ const themeEngine = require('../services/theme-engine');
 const themeMiddleware = themeEngine.middleware;
 const membersService = require('../../server/services/members');
 const offersService = require('../../server/services/offers');
-const recommendationsService = require('../../server/services/recommendations');
+const recommendationsService = require('../../server/services/recommendations').default;
 const customRedirects = require('../../server/services/custom-redirects');
 const linkRedirectsHandler = require('./routers/link-redirects');
 const siteRoutes = require('./routes');
@@ -72,28 +72,14 @@ module.exports = function setupSiteApp(routerConfig) {
   siteApp.get(
     '/.well-known/recommendations.json',
     function lazyRecommendationsWellKnownMw(req, res, next) {
-      return recommendationsService.wellknownController.getRecommendations(req, res, next);
+      return recommendationsService.service.wellknownController.getRecommendations(req, res, next);
     },
   );
 
   const settingsCache = require('../../shared/settings-cache');
-  const routing = require('../services/routing');
-  const { api } = require('../services/proxy');
-  const { createLlmsService } = require('../services/llms/service');
+  const llmsService = require('../services/llms');
   const { createLlmsHandler } = require('../services/llms/handler');
   const { createLlmsDiscovery } = require('./middleware/llms-discovery');
-  const machinePaymentsService = require('../../server/services/machine-payments');
-
-  const llmsService = createLlmsService({
-    settingsCache,
-    config,
-    urlUtils,
-    routing,
-    api,
-  });
-
-  siteApp.set('llmsService', llmsService);
-  siteApp.set('machinePaymentsService', machinePaymentsService);
 
   const llmsHandler = createLlmsHandler({
     llmsService,

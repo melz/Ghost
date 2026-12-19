@@ -23,7 +23,7 @@ function normalizePermissions(directory: string): void {
 
 /** Assemble Admin and its isolated embed renderer from their build outputs. */
 export function assembleAdminAssets(root: string): void {
-  const reactDist = join(root, 'apps/admin/dist');
+  const reactDist = join(root, 'clients/admin/dist');
   const renderer = join(root, 'koenig/koenig-lexical/dist/embed-renderer');
   const built = join(root, 'ghost/core/built');
   const destination = join(built, 'admin');
@@ -38,16 +38,6 @@ export function assembleAdminAssets(root: string): void {
   if (existsSync(leakedRenderer)) {
     throw new Error(
       `Koenig's embed renderer must not be served with Admin assets from ${leakedRenderer}.`,
-    );
-  }
-
-  // The hybrid assembler copied these into Admin's dist; a fresh Vite build clears them.
-  const hybridBundles = ['koenig-lexical', 'activitypub']
-    .map((bundle) => join(reactDist, 'assets', bundle))
-    .filter((path) => existsSync(path));
-  if (hybridBundles.length > 0) {
-    throw new Error(
-      `Admin build output still holds hybrid assets (${hybridBundles.join(', ')}). Rebuild Admin first.`,
     );
   }
 

@@ -32,18 +32,6 @@ describe('Labs Service', function () {
     await configUtils.restore();
   });
 
-  it.each([{}, { editorReact: false, billingReact: false }])(
-    'serves the React editor and billing screens regardless of stored Labs settings: %j',
-    function (storedLabs) {
-      sinon.stub(settingsCache, 'get').withArgs('labs').returns(storedLabs);
-
-      for (const flag of ['editorReact', 'billingReact']) {
-        assert.equal(labs.isSet(flag), true);
-        assert.equal(labs.WRITABLE_KEYS_ALLOWLIST.includes(flag), false);
-      }
-    },
-  );
-
   it('can getAll, even if empty with enabled members', function () {
     assert.deepEqual(
       labs.getAll(),
@@ -272,5 +260,31 @@ describe('Labs Service - Flag Integrity', function () {
       0,
       `There are duplicate flags in the labs configuration: ${duplicates.join(', ')}`,
     );
+  });
+});
+
+describe('Labs Service - Retired flags', function () {
+  afterEach(async function () {
+    sinon.restore();
+    flagOverrides.clear();
+    await configUtils.restore();
+  });
+
+  it('keeps the retired editorLease key unregistered, so settings cannot turn it on', function () {
+    assert.equal(labs.GA_KEYS.includes('editorLeaseV2'), true);
+    assert.equal(labs.WRITABLE_KEYS_ALLOWLIST.includes('editorLease'), false);
+    assert.equal(labs.getAllFlags().includes('editorLease'), false);
+  });
+
+  it('never serves editorLease, whether saved, overridden remotely or pinned in config', function () {
+    sinon.stub(settingsCache, 'get').withArgs('labs').returns({ editorLease: true });
+    assert.equal('editorLease' in labs.getAll(), false);
+
+    flagOverrides.replace({ editorLease: true });
+    assert.equal('editorLease' in labs.getAll(), false);
+
+    configUtils.set('labs', { editorLease: true });
+    assert.equal('editorLease' in labs.getAll(), false);
+    assert.equal(labs.isSet('editorLease'), false);
   });
 });

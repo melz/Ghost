@@ -1,6 +1,7 @@
 import type { ReadonlyDeep } from 'type-fest';
-import type { Knex } from 'knex';
-import type { AddAutomationData, AutomationTriggerTierScope } from './automations-repository-2';
+import type { AutomationStepStatus } from './automation-step-status';
+import type { AddAutomationData, EditAutomationData } from './automations-schemas';
+import type { AutomationTriggerRule, AutomationTriggerRuleDefinition } from './trigger-rules';
 
 export type Pagination = {
   page: number;
@@ -80,35 +81,8 @@ export type AutomationBrowseResult = AutomationSummary & {
 export type Automation = AutomationSummary & {
   actions: AutomationAction[];
   edges: AutomationEdge[];
-} & (
-    | {
-        trigger_tier_scope: null | 'free' | 'all_paid';
-        trigger_tier_ids: null;
-      }
-    | {
-        trigger_tier_scope: 'selected_paid';
-        trigger_tier_ids: string[];
-      }
-  );
-
-export type EditAutomationData = {
-  name?: string;
-  description?: string;
-  status: AutomationStatus;
-} & (
-  | { actions: AutomationAction[]; edges: AutomationEdge[] }
-  | { actions?: never; edges?: never }
-) &
-  (
-    | {
-        trigger_tier_scope?: null | 'free' | 'all_paid';
-        trigger_tier_ids?: null;
-      }
-    | {
-        trigger_tier_scope: 'selected_paid';
-        trigger_tier_ids: string[];
-      }
-  );
+  trigger_rules: AutomationTriggerRuleDefinition[];
+};
 
 export type AutomatedEmailRecipientWithMailgunId = {
   id: string;
@@ -116,37 +90,19 @@ export type AutomatedEmailRecipientWithMailgunId = {
   automation_action_revision_id: string;
 };
 
-export type AutomatedEmailEvents = {
-  deliveredAt?: Date;
-  openedAt?: Date;
-  automationActionRevisionId: string;
-};
-
-export type RecordEmailSentOptions = Readonly<{
-  automationActionRevisionId: string;
-  automationRunStepId: string;
-  mailgunMessageId?: string;
-  memberEmail: string;
-  memberId: string;
-  memberName: string | null;
-  memberUuid: string;
-  trackClicks: boolean;
-  trackOpens: boolean;
-}>;
-
 type AutomationStepBase = {
   id: string;
   locked_by: string;
   automation_run_id: string;
   automation_id: string;
-  automation_trigger_tier_scope: null | AutomationTriggerTierScope;
-  automation_trigger_tier_ids: string[];
+  automation_trigger_rules: AutomationTriggerRule[];
   automation_status: AutomationStatus;
   member_id: string | null;
   member_email: string;
   action_id: string;
   automation_action_revision_id: string;
   ready_at: Date;
+  priority: number;
   step_attempts: number;
 };
 
@@ -165,17 +121,6 @@ export type AutomationStepToRun = ReadonlyDeep<
         }
     )
 >;
-
-export const AUTOMATION_STEP_TERMINAL_STATUSES = [
-  'automation disabled',
-  'failed',
-  'finished',
-  'member changed status',
-  'member unsubscribed',
-] as const;
-
-export type AutomationStepTerminalStatus = (typeof AUTOMATION_STEP_TERMINAL_STATUSES)[number];
-export type AutomationStepStatus = 'pending' | AutomationStepTerminalStatus;
 
 export type AutomationRunHistoryAction =
   | WaitAction
@@ -215,7 +160,6 @@ export type AutomationRunMember = {
 
 export type AutomationsRepository = {
   browse(): Promise<Page<AutomationSummary>>;
-  getNumberOfAutomations(): Promise<number>;
   exists(id: string): Promise<boolean>;
   getById(id: string): Promise<Automation | null>;
   getRunHistory(automationId: string, runId: string): Promise<AutomationRunHistory | null>;
@@ -247,62 +191,9 @@ export type AutomationsRepository = {
     nextStepReadyAt: Date | null;
   }>;
   /**
-   * Atomically finish a locked step and create the next one so concurrent
-   * runners cannot enqueue duplicates.
-   *
-   * Returns the next step's ready time, or null if no next step was created.
-   */
-  finishStepAndEnqueueNext(
-    step: Pick<AutomationStepToRun, 'id' | 'locked_by' | 'action_id' | 'automation_run_id'>,
-  ): Promise<Date | null>;
-  /**
-   * Stop a locked step without continuing the automation, preserving the
-   * reason it ended.
-   *
-   * Returns whether the step was updated.
-   */
-  markStepTerminal(
-    step: Pick<AutomationStepToRun, 'id' | 'locked_by'>,
-    status: AutomationStepTerminalStatus,
-  ): Promise<boolean>;
-  /**
-   * Put a locked step back in the queue for another attempt.
-   *
-   * Returns whether the step was updated.
-   */
-  retryStep(
-    step: Pick<AutomationStepToRun, 'id' | 'locked_by'>,
-    retryAt: Readonly<Date>,
-  ): Promise<boolean>;
-  /**
-   * Record a sent email and increment its action revision's sent count.
-   */
-  recordEmailSent(options: RecordEmailSentOptions): Promise<void>;
-  /**
    * Fetch sent emails by their Mailgun IDs.
    */
   getAutomatedEmailRecipientsByMailgunIds(
     mailgunMessageIds: ReadonlyArray<string>,
   ): Promise<AutomatedEmailRecipientWithMailgunId[]>;
-  /**
-   * Track delivery and open events.
-   */
-  trackEmailDeliveredAndOpened(
-    eventsByAutomatedEmailRecipientId: ReadonlyDeep<Map<string, AutomatedEmailEvents>>,
-  ): Promise<void>;
-  /**
-   * Record the first click timestamp for the automated email recipient identified by a run step.
-   *
-   */
-  trackEmailClicked(
-    options: {
-      automationActionRevisionId: string;
-      automationRunStepId: string;
-      memberId: string;
-      clickedAt: Readonly<Date>;
-    },
-    transactionOptions?: {
-      transacting?: Knex.Transaction;
-    },
-  ): Promise<void>;
 };

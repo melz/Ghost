@@ -1,4 +1,5 @@
 const ghostBookshelf = require('./base');
+const { countsPublishedPostsOnly } = require('../auth/policy/post-counts');
 const tpl = require('@tryghost/tpl');
 const errors = require('@tryghost/errors');
 const urlUtils = require('../../shared/url-utils').default;
@@ -124,7 +125,7 @@ const Tag = ghostBookshelf.Model.extend(
         return ghostBookshelf.Model.generateSlug(Tag, this.get('slug') || this.get('name'), {
           transacting: options.transacting,
         }).then(function then(slug) {
-          self.set({ slug: slug });
+          self.set({ slug });
         });
       }
     },
@@ -180,7 +181,8 @@ const Tag = ghostBookshelf.Model.extend(
               .whereRaw('posts_tags.tag_id = tags.id')
               .as('count__posts');
 
-            if (options.context && options.context.public) {
+            const { context } = options;
+            if (context && (context.public || countsPublishedPostsOnly(context.principal))) {
               // @TODO use the filter behavior for posts
               qb.andWhere('posts.type', '=', 'post');
               qb.andWhere('posts.status', '=', 'published');
@@ -196,24 +198,26 @@ const Tag = ghostBookshelf.Model.extend(
       });
       options.withRelated = ['posts'];
 
-      return this.forge({ id: options.id })
-        .fetch(options)
-        .then(function destroyTagsAndPost(tag) {
-          if (!tag) {
-            return Promise.reject(
-              new errors.NotFoundError({
-                message: tpl(messages.tagNotFound),
-              }),
-            );
-          }
+      const destroyTag = async (transacting) => {
+        // Detaching changes the relations of the posts, so lock them as an edit would
+        await ghostBookshelf
+          .model('Post')
+          .lockLinkedForUpdate('posts_tags', 'post_id', { tag_id: options.id }, { transacting });
 
-          return tag
-            .related('posts')
-            .detach(null, options)
-            .then(function destroyTags() {
-              return tag.destroy(options);
-            });
-        });
+        const tag = await this.forge({ id: options.id }).fetch({ ...options, transacting });
+        if (!tag) {
+          throw new errors.NotFoundError({
+            message: tpl(messages.tagNotFound),
+          });
+        }
+
+        await tag.related('posts').detach(null, { ...options, transacting });
+        return tag.destroy({ ...options, transacting });
+      };
+
+      return options.transacting
+        ? destroyTag(options.transacting)
+        : this.transactionLockingLinked(destroyTag);
     },
   },
 );

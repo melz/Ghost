@@ -1,3 +1,4 @@
+import type { GhostLogger } from '@tryghost/logging';
 import {
   buildSignedWebhookRequest,
   describeWebhookError,
@@ -21,15 +22,9 @@ type VerificationWebhookServiceDependencies = {
   config: {
     get: (key: string) => unknown;
   };
-  logging: {
-    info: (message: string) => void;
-    warn: (message: string) => void;
-    error: (message: string) => void;
-  };
+  logging: Pick<GhostLogger, 'info' | 'warn' | 'error'>;
   request: (url: string, options: unknown) => Promise<unknown>;
 };
-
-const MAX_RETRY_LIMIT = 5;
 
 export class VerificationWebhookService {
   #config: VerificationWebhookServiceDependencies['config'];
@@ -86,7 +81,6 @@ export class VerificationWebhookService {
     const requestOptions = buildSignedWebhookRequest({
       payload,
       secret: typeof webhookSecret === 'string' && webhookSecret !== '' ? webhookSecret : undefined,
-      retryLimit: process.env.NODE_ENV?.startsWith('test') ? 0 : MAX_RETRY_LIMIT,
     });
 
     const sanitizedWebhookUrl = sanitizeWebhookUrl(webhookUrl);

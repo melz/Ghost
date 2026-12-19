@@ -1,4 +1,95 @@
-const statsService = require('../../services/stats');
+const omit = require('lodash/omit');
+const { parseCondition, statementsOf } = require('../../lib/filters');
+const statsService = require('../../services/stats').default;
+
+// The caller is left out of the cache key: permissions run before the cache, and these routes
+// answer the same for every caller they let through
+const cacheOptions = (frame) => omit(frame.options, 'context');
+
+// The API pipeline keeps each method's cache by reference when it builds the
+// controller, before boot initializes Stats. Resolve the optional stats cache
+// per request instead. Without one, a miss lets the pipeline run the query
+// once itself, as it does for a method with no cache.
+const statsCache = {
+  get(key, fetchData) {
+    const adapter = statsService.service.cache;
+    return adapter ? adapter.get(key, fetchData) : undefined;
+  },
+  set(key, value) {
+    const adapter = statsService.service.cache;
+    return adapter ? adapter.set(key, value) : undefined;
+  },
+};
+
+// Period pages must not be mixed with cached pages from different points in time.
+const newsletterBasicCache = {
+  get(key, getResponse) {
+    return JSON.parse(key).options.page === undefined
+      ? statsCache.get(key, getResponse)
+      : undefined;
+  },
+  set(key, response) {
+    if (JSON.parse(key).options.page === undefined) {
+      return statsCache.set(key, response);
+    }
+  },
+};
+
+// Hiding or showing a comment changes only its status, and every status but deleted
+// is counted, so only a status filter changes. An invalid filter is left to the query.
+const filtersOnCommentStatus = (filter) => {
+  try {
+    return statementsOf(parseCondition(filter)).some(({ key }) => key === 'status');
+  } catch {
+    return true;
+  }
+};
+
+const commentsStatsCache = {
+  get(key, getResponse) {
+    const { filter } = JSON.parse(key).options;
+    return filter && filtersOnCommentStatus(filter) ? undefined : statsCache.get(key, getResponse);
+  },
+  set(key, response) {
+    const { filter } = JSON.parse(key).options;
+    if (!filter || !filtersOnCommentStatus(filter)) {
+      return statsCache.set(key, response);
+    }
+  },
+};
+
+/**
+ * @param {'getCommentsOverview' | 'getCommentsTopPosts' | 'getCommentsTopCommenters'} serviceMethod
+ * @param {string[]} [extraOptions]
+ */
+function commentsStatsEndpoint(serviceMethod, extraOptions = []) {
+  const options = ['date_from', 'date_to', 'timezone', 'filter', ...extraOptions];
+  return {
+    headers: {
+      cacheInvalidate: false,
+    },
+    options,
+    permissions: {
+      docName: 'comments',
+      method: 'browse',
+    },
+    cache: commentsStatsCache,
+    generateCacheKeyData(frame) {
+      return {
+        method: serviceMethod,
+        options: Object.fromEntries(options.map((option) => [option, frame.options[option]])),
+      };
+    },
+    async query(frame) {
+      const result = await statsService.service.api[serviceMethod](frame.options);
+      return {
+        data: result.data ?? [result],
+        // Admin must detect support: older endpoints silently ignore filter.
+        meta: { filters: true },
+      };
+    },
+  };
+}
 
 /** @type {import('@tryghost/api-framework').Controller} */
 const controller = {
@@ -12,15 +103,15 @@ const controller = {
       method: 'browse',
     },
     options: ['date_from'],
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'memberCountHistory',
-        options: frame.options,
+        options: cacheOptions(frame),
       };
     },
     async query(frame) {
-      return await statsService.api.getMemberCountHistory({
+      return await statsService.service.api.getMemberCountHistory({
         dateFrom: frame?.options?.date_from,
       });
     },
@@ -34,15 +125,15 @@ const controller = {
       method: 'browse',
     },
     options: ['date_from'],
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'mrr',
-        options: frame.options,
+        options: cacheOptions(frame),
       };
     },
     async query(frame) {
-      return await statsService.api.getMRRHistory({
+      return await statsService.service.api.getMRRHistory({
         dateFrom: frame?.options?.date_from,
       });
     },
@@ -55,14 +146,14 @@ const controller = {
       docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData() {
       return {
         method: 'subscriptions',
       };
     },
     async query() {
-      return await statsService.api.getSubscriptionCountHistory();
+      return await statsService.service.api.getSubscriptionCountHistory();
     },
   },
   referrersHistory: {
@@ -70,18 +161,19 @@ const controller = {
       cacheInvalidate: false,
     },
     data: ['id'],
+    // Returns MRR, so it needs the same permission as the mrr endpoint
     permissions: {
-      docName: 'posts',
+      docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData() {
       return {
         method: 'referrersHistory',
       };
     },
     async query() {
-      return await statsService.api.getReferrersHistory();
+      return await statsService.service.api.getReferrersHistory();
     },
   },
   topContent: {
@@ -107,30 +199,33 @@ const controller = {
       'utm_term',
     ],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'topContent',
-        options: frame.options,
+        options: cacheOptions(frame),
       };
     },
     async query(frame) {
-      return await statsService.api.getTopContent(frame.options);
+      return await statsService.service.api.getTopContent(frame.options);
     },
   },
+  commentsOverview: commentsStatsEndpoint('getCommentsOverview'),
+  commentsTopPosts: commentsStatsEndpoint('getCommentsTopPosts', ['limit']),
+  commentsTopCommenters: commentsStatsEndpoint('getCommentsTopCommenters', ['limit']),
   topPosts: {
     headers: {
       cacheInvalidate: false,
     },
     options: ['order', 'limit', 'date_from', 'date_to', 'timezone', 'post_type'],
+    // Returns MRR, so it needs the same permission as the mrr endpoint
     permissions: {
-      docName: 'posts',
+      docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'topPosts',
@@ -145,7 +240,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getTopPosts(frame.options);
+      return await statsService.service.api.getTopPosts(frame.options);
     },
   },
   topPostsViews: {
@@ -154,10 +249,9 @@ const controller = {
     },
     options: ['order', 'limit', 'date_from', 'date_to', 'timezone'],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'topPostsViews',
@@ -171,7 +265,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getTopPostsViews(frame.options);
+      return await statsService.service.api.getTopPostsViews(frame.options);
     },
   },
   newsletterStats: {
@@ -180,10 +274,9 @@ const controller = {
     },
     options: ['order', 'limit', 'date_from', 'date_to', 'timezone', 'newsletter_id'],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getNewsletterStats',
@@ -198,25 +291,37 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getNewsletterStats(frame.options);
+      return await statsService.service.api.getNewsletterStats(frame.options);
     },
   },
   newsletterBasicStats: {
     headers: {
       cacheInvalidate: false,
     },
-    options: ['order', 'limit', 'date_from', 'date_to', 'timezone', 'newsletter_id'],
+    options: [
+      'order',
+      'limit',
+      'page',
+      'after_id',
+      'after_date',
+      'date_from',
+      'date_to',
+      'timezone',
+      'newsletter_id',
+    ],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: newsletterBasicCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getNewsletterBasicStats',
         options: {
           order: frame.options.order,
           limit: frame.options.limit,
+          page: frame.options.page,
+          after_id: frame.options.after_id,
+          after_date: frame.options.after_date,
           date_from: frame.options.date_from,
           date_to: frame.options.date_to,
           timezone: frame.options.timezone,
@@ -225,30 +330,30 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getNewsletterBasicStats(frame.options);
+      return await statsService.service.api.getNewsletterBasicStats(frame.options);
     },
   },
   newsletterClickStats: {
     headers: {
       cacheInvalidate: false,
     },
-    options: ['newsletter_id', 'post_ids'],
+    options: ['newsletter_id', 'post_ids', 'fail_on_error'],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getNewsletterClickStats',
         options: {
           newsletter_id: frame.options.newsletter_id,
           post_ids: frame.options.post_ids,
+          fail_on_error: frame.options.fail_on_error,
         },
       };
     },
     async query(frame) {
-      return await statsService.api.getNewsletterClickStats(frame.options);
+      return await statsService.service.api.getNewsletterClickStats(frame.options);
     },
   },
   subscriberCount: {
@@ -257,10 +362,9 @@ const controller = {
     },
     options: ['date_from', 'date_to', 'newsletter_id'],
     permissions: {
-      docName: 'posts',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getNewsletterSubscriberStats',
@@ -272,7 +376,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getNewsletterSubscriberStats(frame.options);
+      return await statsService.service.api.getNewsletterSubscriberStats(frame.options);
     },
   },
   postReferrers: {
@@ -289,11 +393,12 @@ const controller = {
         },
       },
     },
+    // Returns MRR, so it needs the same permission as the mrr endpoint
     permissions: {
-      docName: 'posts',
+      docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'postReferrers',
@@ -303,7 +408,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getReferrersForPost(frame.data.id, frame.options);
+      return await statsService.service.api.getReferrersForPost(frame.data.id, frame.options);
     },
   },
   postGrowthStats: {
@@ -319,11 +424,12 @@ const controller = {
         },
       },
     },
+    // Returns MRR, so it needs the same permission as the mrr endpoint
     permissions: {
-      docName: 'posts',
+      docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'postGrowthStats',
@@ -333,7 +439,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getGrowthStatsForPost(frame.data.id);
+      return await statsService.service.api.getGrowthStatsForPost(frame.data.id);
     },
   },
   postStats: {
@@ -349,11 +455,14 @@ const controller = {
         },
       },
     },
+    // One post's stats. An app also needs post:read_stats.
     permissions: {
       docName: 'posts',
-      method: 'browse',
+      method: 'read',
+      finerScope: 'post:read_stats',
+      identifier: (frame) => frame.data.id,
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getPostStats',
@@ -363,7 +472,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getPostStats(frame.data.id);
+      return await statsService.service.api.getPostStats(frame.data.id);
     },
   },
   postsVisitorCounts: {
@@ -379,11 +488,13 @@ const controller = {
         },
       },
     },
+    // Counts for a batch of posts. An app also needs post:read_stats.
     permissions: {
       docName: 'posts',
-      method: 'browse',
+      method: 'read',
+      finerScope: 'post:read_stats',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getPostsVisitorCounts',
@@ -393,7 +504,9 @@ const controller = {
       };
     },
     async query(frame) {
-      const visitorCounts = await statsService.api.getPostsVisitorCounts(frame.data.postUuids);
+      const visitorCounts = await statsService.service.api.getPostsVisitorCounts(
+        frame.data.postUuids,
+      );
 
       // Return in format expected by serializer
       return {
@@ -414,11 +527,13 @@ const controller = {
         },
       },
     },
+    // Counts for a batch of posts. An app also needs post:read_stats.
     permissions: {
       docName: 'posts',
-      method: 'browse',
+      method: 'read',
+      finerScope: 'post:read_stats',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'getPostsMemberCounts',
@@ -428,7 +543,7 @@ const controller = {
       };
     },
     async query(frame) {
-      const memberCounts = await statsService.api.getPostsMemberCounts(frame.data.postIds);
+      const memberCounts = await statsService.service.api.getPostsMemberCounts(frame.data.postIds);
 
       // Return in format expected by serializer
       return {
@@ -441,11 +556,12 @@ const controller = {
       cacheInvalidate: false,
     },
     options: ['order', 'limit', 'date_from', 'date_to', 'timezone', 'member_status'],
+    // Returns MRR, so it needs the same permission as the mrr endpoint
     permissions: {
-      docName: 'posts',
+      docName: 'members',
       method: 'browse',
     },
-    cache: statsService.cache,
+    cache: statsCache,
     generateCacheKeyData(frame) {
       return {
         method: 'topSourcesGrowth',
@@ -460,7 +576,7 @@ const controller = {
       };
     },
     async query(frame) {
-      return await statsService.api.getTopSourcesWithRange(frame.options);
+      return await statsService.service.api.getTopSourcesWithRange(frame.options);
     },
   },
 };

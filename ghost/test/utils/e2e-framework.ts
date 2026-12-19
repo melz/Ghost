@@ -13,7 +13,6 @@
 //
 // The output state checker is responsible for checking the response from the app after performing a request.
 import debugFactory from '@tryghost/debug';
-// @ts-expect-error This module lacks type definitions.
 import * as expressTest from '@tryghost/express-test';
 import * as fs from 'fs-extra';
 import * as path from 'node:path';
@@ -24,13 +23,11 @@ import assert from 'node:assert/strict';
 import fixtureUtils from './fixture-utils';
 import { cacheRules } from './fixtures/cache-rules';
 import * as redirectsUtils from './redirects';
-// @ts-expect-error This module lacks type definitions.
 import configUtils from './config-utils';
 import * as urlServiceUtils from './url-service-utils';
 // @ts-expect-error This module lacks type definitions.
 import mockManager from './e2e-framework-mock-manager';
-// @ts-expect-error This module lacks type definitions.
-import boot from '../../core/boot';
+import { boot } from '../../bootstrap';
 import {
   AdminAPITestAgent,
   ContentAPITestAgent,
@@ -45,12 +42,15 @@ import settingsService from '../../core/server/services/settings/settings-servic
 import supertest from 'supertest';
 // @ts-expect-error This module lacks type definitions.
 import { stopGhost } from './e2e-utils';
-import adapterManager from '../../core/server/services/adapter-manager';
-// @ts-expect-error This module lacks type definitions.
+import { getAdapterManager } from '../../core/legacy-registry/adapter-manager';
 import DomainEvents from '@tryghost/domain-events';
 import * as hostLimits from './host-limits-utils';
 // @ts-expect-error This module lacks type definitions.
 import urlUtils from './url-utils';
+
+// require, not import: when a test imports this file, an import here would
+// get vitest's own copy of the module, not the jobs service Ghost's boot set up
+const jobsService = require('../../core/server/services/jobs-service');
 
 const debug = debugFactory('test');
 const { any, stringMatching } = expressTest.snapshot;
@@ -67,7 +67,7 @@ let totalBoots = 0;
  * @returns {Promise<Express.Application>} ghost
  */
 const startGhost = async (options = {}) => {
-  await require('../../core/server/services/jobs-service').shutdown();
+  await jobsService.shutdown();
   await DomainEvents.allSettled();
 
   /**
@@ -81,7 +81,7 @@ const startGhost = async (options = {}) => {
   configUtils.set('paths:contentPath', contentFolder);
 
   // Adapter cache has to be cleared to avoid reusing cached adapter instances between restarts
-  adapterManager.clearCache();
+  getAdapterManager().clearCache();
 
   // Reset the URL service so we clear out all the listeners
   urlServiceUtils.resetRouters();
@@ -100,7 +100,8 @@ const startGhost = async (options = {}) => {
   const bootOptions = Object.assign({}, defaults, options);
 
   const bootNow = Date.now();
-  const ghostServer = await boot(bootOptions);
+  // The GhostServer or app core/boot.js returns, which it does not type.
+  const ghostServer: any = await boot(bootOptions);
   const bootTime = Date.now() - bootNow;
   totalStartTime += bootTime;
   totalBoots += 1;
@@ -194,12 +195,13 @@ const getFixture = (type: string, index = 0) => {
 };
 
 /**
- * Reset rate limit instances (not the brute table)
+ * Reset rate limit instances and clear their counters. Limiter names are stable,
+ * so rebuilding the instances alone keeps the old counts.
  */
-const resetRateLimits = () => {
-  // Reset rate limiting instances
+const resetRateLimits = async () => {
   const { spamPrevention } = require('../../core/server/web/shared/middleware/api');
   spamPrevention.reset();
+  await db.truncate('rate_limits');
 };
 
 /**
@@ -229,7 +231,7 @@ const resetData = async () => {
   await db.reset({ truncate: true });
 
   // Reset rate limiting instances (resetting the table is not enough!)
-  resetRateLimits();
+  await resetRateLimits();
 
   resetImageSizeCache();
 };
@@ -380,11 +382,12 @@ const getGhostAPIAgent = async () => {
 
 /**
  *
- * @returns {Promise<{adminAgent: InstanceType<AdminAPITestAgent>, membersAgent: InstanceType<MembersAPITestAgent>}>} agents
+ * @returns {Promise<{adminAgent: InstanceType<AdminAPITestAgent>, membersAgent: InstanceType<MembersAPITestAgent>, contentAPIAgent: InstanceType<ContentAPITestAgent>}>} agents
  */
 const getAgentsForMembers = async () => {
   let membersAgent;
   let adminAgent;
+  let contentAPIAgent;
 
   const bootOptions = {
     frontend: true,
@@ -402,6 +405,10 @@ const getAgentsForMembers = async () => {
       apiURL: '/ghost/api/admin/',
       originURL,
     });
+    contentAPIAgent = new ContentAPITestAgent(app, {
+      apiURL: '/ghost/api/content/',
+      originURL,
+    });
   } catch (error) {
     if (error instanceof Error) {
       error.message = `Unable to create test agent. ${error.message}`;
@@ -412,6 +419,7 @@ const getAgentsForMembers = async () => {
   return {
     adminAgent,
     membersAgent,
+    contentAPIAgent,
   };
 };
 
@@ -484,7 +492,7 @@ const insertWebhook = ({
 }) => {
   return fixtureUtils.fixtures.insertWebhook(
     {
-      event: event,
+      event,
       target_url: url,
     },
     {
@@ -579,7 +587,7 @@ export const agentProvider = {
 // DB state manipulation
 export const fixtureManager = {
   get: getFixture,
-  insertWebhook: insertWebhook,
+  insertWebhook,
   getCurrentOwnerUser: fixtureUtils.getCurrentOwnerUser,
   init: initFixtures,
   restore: resetData,

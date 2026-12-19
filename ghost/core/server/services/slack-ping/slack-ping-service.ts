@@ -1,6 +1,7 @@
 import errors from '@tryghost/errors';
 import tpl from '@tryghost/tpl';
-import { getUnixTime } from '../../../kernel/clock';
+import type { GhostLogger } from '@tryghost/logging';
+import { getUnixTime } from '#support/time';
 
 import { messages, defaultPostSlugs } from './constants';
 
@@ -21,12 +22,6 @@ type UrlUtils = {
 
 type BlogIcon = {
   getIconUrl(options: { absolute: boolean }): string;
-};
-
-type Logging = {
-  info(...args: unknown[]): void;
-  warn(...args: unknown[]): void;
-  error(...args: unknown[]): void;
 };
 
 type RequestFn = (url: string, options: Record<string, unknown>) => Promise<unknown>;
@@ -67,7 +62,7 @@ type SlackPingPayload = {
 export type SlackPingServiceDeps = {
   blogIcon: BlogIcon;
   events: ModelEvents;
-  logging: Logging;
+  logging: Pick<GhostLogger, 'info' | 'warn' | 'error'>;
   request: RequestFn;
   settingsCache: SettingsCache;
   urlService: UrlService;
@@ -84,7 +79,7 @@ function hasPostProperties(data: Record<string, unknown>): boolean {
 export class SlackPingService {
   blogIcon: BlogIcon;
   events: ModelEvents;
-  logging: Logging;
+  logging: Pick<GhostLogger, 'info' | 'warn' | 'error'>;
   request: RequestFn;
   settingsCache: SettingsCache;
   urlService: UrlService;
@@ -199,7 +194,7 @@ export class SlackPingService {
           attachments: [
             {
               fallback: 'Sorry, content cannot be shown.',
-              title: title,
+              title,
               title_link: message,
               author_name: blogTitle,
               image_url: post
@@ -253,7 +248,7 @@ export class SlackPingService {
       }).catch((err: Error) => {
         this.logging.error(
           new errors.InternalServerError({
-            err: err,
+            err,
             context: tpl(messages.requestFailedError, { service: 'slack' }),
             help: tpl(messages.requestFailedHelp, { url: 'https://docs.ghost.org/' }),
           }),

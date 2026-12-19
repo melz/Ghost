@@ -25,6 +25,8 @@ const allowedKeys = [
   'pintura',
   'signupForm',
   'security',
+  'auth',
+  'cardVisibility',
 ];
 
 describe('Public-config response builders', function () {
@@ -44,6 +46,29 @@ describe('Public-config response builders', function () {
       const configProperties = getConfigProperties();
 
       assert.deepEqual(Object.keys(configProperties), allowedKeys);
+    });
+
+    it('should list the cards whose visibility this server supports', function () {
+      const { cardVisibility } = getConfigProperties();
+      for (const nodeType of [
+        'html',
+        'call-to-action',
+        'image',
+        'gallery',
+        'video',
+        'audio',
+        'file',
+      ]) {
+        assert(cardVisibility.includes(nodeType), `expected ${nodeType} in cardVisibility`);
+      }
+      assert(!cardVisibility.includes('embed'));
+    });
+
+    it('should return the auth engine outside security', function () {
+      assert.deepEqual(getConfigProperties().auth, { engine: 'legacy' });
+
+      configUtils.set({ 'database:client': 'mysql2', 'auth:engine': 'better-auth' });
+      assert.deepEqual(getConfigProperties().auth, { engine: 'better-auth' });
     });
 
     it('should return GHOST_BUILD_VERSION as version when set', function () {
@@ -240,7 +265,7 @@ describe('Public-config response builders', function () {
       assert.equal(configProperties.featurebase.apiKey, undefined);
     });
 
-    it('should strip webhook secrets from hostSettings', function () {
+    it('should strip secrets, internal URLs and verification thresholds from hostSettings', function () {
       configUtils.set('hostSettings', {
         siteId: '123',
         export: {
@@ -249,13 +274,20 @@ describe('Public-config response builders', function () {
         },
         emailVerification: {
           verified: true,
+          adminThreshold: 100,
+          apiThreshold: 200,
+          importThreshold: 300,
+          removedRecipientsThreshold: 400,
           webhookType: 'email_verification',
           webhookUrl: 'https://example.com/verify',
           webhookSecret: 'verification-secret',
+          emailSendingDisabledMessage: 'Sending is on hold',
+          automationSendingDisabledMessage: 'Automations are on hold',
         },
-        supportRequest: {
-          webhookUrl: 'https://example.com/support',
-          webhookSecret: 'support-request-secret',
+        milestones: {
+          enabled: true,
+          url: 'https://example.com/milestones',
+          minThreshold: 100,
         },
       });
 
@@ -267,14 +299,18 @@ describe('Public-config response builders', function () {
           webhookUrl: 'https://example.com/export',
         },
         emailVerification: {
-          verified: true,
-          webhookType: 'email_verification',
-          webhookUrl: 'https://example.com/verify',
+          emailSendingDisabledMessage: 'Sending is on hold',
+          automationSendingDisabledMessage: 'Automations are on hold',
         },
-        supportRequest: {
-          webhookUrl: 'https://example.com/support',
+        milestones: {
+          enabled: true,
+          minThreshold: 100,
         },
       });
+      assert.equal(
+        configUtils.config.get('hostSettings').milestones.url,
+        'https://example.com/milestones',
+      );
     });
   });
 });

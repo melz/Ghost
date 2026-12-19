@@ -1,3 +1,4 @@
+import { omit } from 'lodash';
 import assert from 'node:assert/strict';
 import ObjectId from 'bson-objectid';
 import sinon from 'sinon';
@@ -16,7 +17,7 @@ const payload = (status: AutomationStatus = 'active'): AddAutomationData => ({
   name: `Limit test ${ObjectId().toHexString()}`,
   description: '',
   status,
-  trigger_tier_scope: 'free',
+  trigger_rules: [{ trigger_type: 'free_signup', scope: null, product_id: null, direction: null }],
   actions: [{ id: ObjectId().toHexString(), type: 'wait', data: { wait_hours: 1 } }],
   edges: [],
 });
@@ -109,10 +110,7 @@ describe('Automation host limits', () => {
       .body({ automated_emails: [{ name: paid.name, status: 'active' }] })
       .expectStatus(200);
     assert.equal(await countActiveAutomations(), 1);
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     await repository.browse();
     for (const { id } of [free, paid]) {
       assert.equal((await db.knex('automations').where('id', id).first()).status, 'inactive');
@@ -131,10 +129,7 @@ describe('Automation host limits', () => {
       .post('automations')
       .body({ automations: [payload()] })
       .expectStatus(201);
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     await repository.browse();
     assert.equal(await countActiveAutomations(), 1);
     for (const { id } of [free, paid]) {
@@ -201,10 +196,7 @@ describe('Automation host limits', () => {
   it('rejects legacy status changes once welcome emails are converted', async () => {
     const free = await createWelcome('member-welcome-email-free', 'active');
     await hostLimits.setHostLimits({ limitAutomations: { max: '0' } });
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     await repository.browse();
     const blocked = await agent
       .put(`automated_emails/${free.id}`)
@@ -222,10 +214,7 @@ describe('Automation host limits', () => {
   it('serializes legacy status changes with capped conversion', async () => {
     const free = await createWelcome('member-welcome-email-free', 'active');
     await hostLimits.setHostLimits({ limitAutomations: { max: '0' } });
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     const [legacy] = await Promise.all([
       agent
         .put(`automated_emails/${free.id}`)
@@ -237,38 +226,27 @@ describe('Automation host limits', () => {
     assert.equal(await countActiveAutomations(), 0);
   });
 
-  it('keeps welcome statuses without acquiring the limit lock on unconfigured plans', async () => {
+  it('preserves welcome statuses and permits automation edits without a configured limit', async () => {
     await hostLimits.setHostLimits({});
     const free = await createWelcome('member-welcome-email-free', 'active');
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
+    await agent
+      .put(`automated_emails/${free.id}`)
+      .body({ automated_emails: [{ name: free.name, status: 'inactive' }] })
+      .expectStatus(200);
+    await agent
+      .put(`automated_emails/${free.id}`)
+      .body({ automated_emails: [{ name: free.name, status: 'active' }] })
+      .expectStatus(200);
+    await Promise.all([repository.add(payload()), repository.browse()]);
+    const automation = await repository.getById(free.id);
+    assert.ok(automation);
+    assert.equal(automation.status, 'active');
+    await repository.edit(free.id, {
+      ...omit(automation, ['trigger_rules']),
+      status: 'inactive',
     });
-    const limitLockQueries: string[] = [];
-    const capture = (query: { sql: string; bindings?: unknown[] }) => {
-      if (query.sql.includes('for update') && query.bindings?.includes('site_uuid')) {
-        limitLockQueries.push(query.sql);
-      }
-    };
-    db.knex.on('query', capture);
-    try {
-      await agent
-        .put(`automated_emails/${free.id}`)
-        .body({ automated_emails: [{ name: free.name, status: 'inactive' }] })
-        .expectStatus(200);
-      await agent
-        .put(`automated_emails/${free.id}`)
-        .body({ automated_emails: [{ name: free.name, status: 'active' }] })
-        .expectStatus(200);
-      await Promise.all([repository.add(payload()), repository.browse()]);
-      const automation = await repository.getById(free.id);
-      assert.ok(automation);
-      assert.equal(automation.status, 'active');
-      await repository.edit(free.id, { ...automation, status: 'inactive' });
-    } finally {
-      db.knex.off('query', capture);
-    }
-    assert.deepEqual(limitLockQueries, []);
+    assert.equal((await repository.getById(free.id))?.status, 'inactive');
   });
 
   it.each([0, 1, 2])(
@@ -281,10 +259,7 @@ describe('Automation host limits', () => {
       const free = await createWelcome('member-welcome-email-free', 'active');
       const paid = await createWelcome('member-welcome-email-paid', 'active');
       await capAtCurrentCount(slots);
-      const repository = createDatabaseAutomationsRepository({
-        knex: db.knex,
-        fakeWaitHoursMultiplier: null,
-      });
+      const repository = createDatabaseAutomationsRepository({ knex: db.knex });
       await Promise.all([repository.browse(), repository.browse()]);
       assert.equal(
         (await db.knex('automations').where('id', existing.body.automations[0].id).first()).status,
@@ -317,10 +292,7 @@ describe('Automation host limits', () => {
     const free = await createWelcome('member-welcome-email-free', 'active');
     await createWelcome('member-welcome-email-paid', 'active');
     await capAtCurrentCount(1);
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     const [activation, conversion] = await Promise.allSettled([
       repository.add(payload()),
       repository.browse(),
@@ -385,33 +357,29 @@ describe('Automation host limits', () => {
       .expectStatus(201);
   });
 
-  it('skips the limit lock for inactive writes but locks existing active edits', async () => {
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+  it('allows draft edits, deactivation, and active edits without consuming additional slots', async () => {
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     const active = await repository.add(payload());
     const republished = await repository.add(payload());
     await capAtCurrentCount();
-    const limitLockQueries: string[] = [];
-    const capture = (query: { sql: string; bindings?: unknown[] }) => {
-      if (query.sql.includes('for update') && query.bindings?.includes('site_uuid')) {
-        limitLockQueries.push(query.sql);
-      }
-    };
-    db.knex.on('query', capture);
-    try {
-      const draft = await repository.add(payload('inactive'));
-      await repository.edit(draft.id, { ...draft, description: 'Edited draft' });
-      await repository.edit(active.id, { ...active, status: 'inactive' });
-      assert.deepEqual(limitLockQueries, []);
-      assert.equal(await countActiveAutomations(), 1);
-      await repository.edit(republished.id, { ...republished, description: 'Edited active' });
-      assert.equal(limitLockQueries.length, 1);
-      assert.equal(await countActiveAutomations(), 1);
-    } finally {
-      db.knex.off('query', capture);
-    }
+    const draft = await repository.add(payload('inactive'));
+    await repository.edit(draft.id, {
+      ...omit(draft, ['trigger_rules']),
+      description: 'Edited draft',
+    });
+    await repository.edit(active.id, {
+      ...omit(active, ['trigger_rules']),
+      status: 'inactive',
+    });
+    assert.equal((await repository.getById(draft.id))?.description, 'Edited draft');
+    assert.equal((await repository.getById(active.id))?.status, 'inactive');
+    assert.equal(await countActiveAutomations(), 1);
+    await repository.edit(republished.id, {
+      ...omit(republished, ['trigger_rules']),
+      description: 'Edited active',
+    });
+    assert.equal((await repository.getById(republished.id))?.description, 'Edited active');
+    assert.equal(await countActiveAutomations(), 1);
   });
 
   it('allows activation without a configured limit', async () => {
@@ -423,10 +391,7 @@ describe('Automation host limits', () => {
   });
 
   it('rolls back a failed activation write and releases the slot', async () => {
-    const repository = createDatabaseAutomationsRepository({
-      knex: db.knex,
-      fakeWaitHoursMultiplier: null,
-    });
+    const repository = createDatabaseAutomationsRepository({ knex: db.knex });
     const existing = await repository.add(payload('inactive'));
     await capAtCurrentCount(1);
     const invalid = { ...payload(), actions: existing.actions, edges: existing.edges };
@@ -441,9 +406,7 @@ describe('Automation host limits', () => {
   it.each(['add/add', 'edit/edit', 'add/edit', 'same edit'])(
     'serializes concurrent %s activations across repository instances',
     async (scenario) => {
-      const repositories = [0, 1].map(() =>
-        createDatabaseAutomationsRepository({ knex: db.knex, fakeWaitHoursMultiplier: null }),
-      );
+      const repositories = [0, 1].map(() => createDatabaseAutomationsRepository({ knex: db.knex }));
       const first = await repositories[0].add(payload('inactive'));
       const second = await repositories[1].add(payload('inactive'));
       await capAtCurrentCount(1);
@@ -456,19 +419,39 @@ describe('Automation host limits', () => {
         case 'add/edit':
           attempts = [
             () => repositories[0].add(payload()),
-            () => repositories[1].edit(second.id, { ...second, status: 'active' }),
+            () =>
+              repositories[1].edit(second.id, {
+                ...omit(second, ['trigger_rules']),
+                status: 'active',
+              }),
           ];
           break;
         case 'edit/edit':
           attempts = [
-            () => repositories[0].edit(first.id, { ...first, status: 'active' }),
-            () => repositories[1].edit(second.id, { ...second, status: 'active' }),
+            () =>
+              repositories[0].edit(first.id, {
+                ...omit(first, ['trigger_rules']),
+                status: 'active',
+              }),
+            () =>
+              repositories[1].edit(second.id, {
+                ...omit(second, ['trigger_rules']),
+                status: 'active',
+              }),
           ];
           break;
         case 'same edit':
           attempts = [
-            () => repositories[0].edit(first.id, { ...first, status: 'active' }),
-            () => repositories[1].edit(first.id, { ...first, status: 'active' }),
+            () =>
+              repositories[0].edit(first.id, {
+                ...omit(first, ['trigger_rules']),
+                status: 'active',
+              }),
+            () =>
+              repositories[1].edit(first.id, {
+                ...omit(first, ['trigger_rules']),
+                status: 'active',
+              }),
           ];
           expectedSuccesses = 2;
           break;

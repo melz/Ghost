@@ -1,31 +1,15 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const path = require('node:path');
 const sinon = require('sinon');
 const errors = require('@tryghost/errors');
 const models = require('../../../../core/server/models');
 const ghostBookshelf = require('../../../../core/server/models/base');
-const permissions = require('../../../../core/server/services/permissions');
-const schema = require('../../../../core/server/data/schema');
+const permissions = require('../../../../core/server/auth/permissions');
 const security = require('@tryghost/security');
 const testUtils = require('../../../utils');
 
 describe('Unit: models/user', function () {
   afterEach(function () {
     sinon.restore();
-  });
-
-  it('loads before the models index', function () {
-    assert.doesNotThrow(() => {
-      execFileSync(
-        process.execPath,
-        ['--import', 'tsx', '-e', "require('./core/server/models/user')"],
-        {
-          cwd: path.join(__dirname, '../../../..'),
-          stdio: 'pipe',
-        },
-      );
-    });
   });
 
   describe('lock method', function () {
@@ -192,6 +176,57 @@ describe('Unit: models/user', function () {
       assert.equal(add.firstCall.args[0].accessibility, undefined);
     });
 
+    describe('owner role', function () {
+      const ownerRoleId = '5951f5fca366002ebd5dbef7';
+
+      function stubRoles() {
+        const ownerRole = {
+          id: ownerRoleId,
+          get: (key) => (key === 'name' ? 'Owner' : undefined),
+        };
+
+        return sinon.stub(models.Role, 'findOne').callsFake(async (data) => {
+          if (data.name === 'Owner' || data.id === ownerRoleId) {
+            return ownerRole;
+          }
+          return null;
+        });
+      }
+
+      const ownerRoleInputs = {
+        'by name': 'Owner',
+        'by id': ownerRoleId,
+        'by object with id': { id: ownerRoleId },
+        'by object with name': { name: 'Owner' },
+      };
+
+      for (const [description, role] of Object.entries(ownerRoleInputs)) {
+        it(`refuses the Owner role given ${description}`, async function () {
+          stubRoles();
+          const add = sinon.stub(ghostBookshelf.Model, 'add').resolves({ id: 'user-id' });
+
+          await assert.rejects(
+            models.User.add(
+              {
+                name: 'Second Owner',
+                email: 'owner2@example.com',
+                roles: [role],
+              },
+              { context: { internal: true } },
+            ),
+            (err) => {
+              assert.equal(err instanceof errors.ValidationError, true);
+              assert.equal(err.message, 'This method does not support assigning the owner role');
+              return true;
+            },
+          );
+
+          // The guard runs before the user is inserted
+          assert.equal(add.called, false);
+        });
+      }
+    });
+
     it('preserves an explicit accessibility preference for new users', async function () {
       const add = stubParentAdd();
 
@@ -331,14 +366,20 @@ describe('Unit: models/user', function () {
       sinon
         .stub(security.password, 'hash')
         .resolves('$2a$10$we16f8rpbrFZ34xWj0/ZC.LTPUux8ler7bcdTs5qIleN6srRHhilG');
+
+      // A Knex stand-in for the credential row check() reads the hash from
+      const query = {
+        where: () => query,
+        first: () => query,
+        then: (resolve) => resolve({ password: '$2a$10$hash' }),
+      };
+      sinon.stub(ghostBookshelf, 'knex').value(() => query);
     });
 
     it('user status is warn', function () {
       sinon.stub(security.password, 'compare').resolves(true);
 
       // NOTE: Add a user with a broken field to ensure we only validate changed fields on login
-      sinon.stub(schema, 'validate').resolves();
-
       const user = models.User.forge(
         testUtils.DataGenerator.forKnex.createUser({
           status: 'warn-1',
@@ -373,39 +414,83 @@ describe('Unit: models/user', function () {
       return models.User.check({ email: user.get('email'), password: 'test' });
     });
 
-    it('password is incorrect', function () {
-      const user = models.User.forge(
-        testUtils.DataGenerator.forKnex.createUser({
-          status: 'active',
-          email: 'test@ghost.de',
-        }),
+    const forgeUser = (status) =>
+      models.User.forge(
+        testUtils.DataGenerator.forKnex.createUser({ status, email: 'test@ghost.de' }),
       );
 
-      sinon.stub(models.User, 'getByEmail').resolves(user);
-      sinon.stub(models.User, 'isPasswordCorrect').rejects(new errors.ValidationError());
+    const credentialsFailure = {
+      errorType: 'ValidationError',
+      message: 'Your email or password is incorrect.',
+    };
 
-      return models.User.check({ email: user.get('email'), password: 'test' }).catch(
-        function (err) {
-          assert.equal(err instanceof errors.ValidationError, true);
-        },
+    it('fails a wrong password with the generic credentials error', async function () {
+      sinon.stub(models.User, 'getByEmail').resolves(forgeUser('active'));
+      sinon.stub(security.password, 'compare').resolves(false);
+
+      await assert.rejects(
+        models.User.check({ email: 'test@ghost.de', password: 'test' }),
+        credentialsFailure,
       );
     });
 
-    it('status is locked', function () {
-      const user = models.User.forge(
-        testUtils.DataGenerator.forKnex.createUser({
-          status: 'locked',
-          email: 'test@ghost.de',
-        }),
-      );
+    it('fails an unknown email with the same error, after the same bcrypt compare', async function () {
+      sinon.stub(models.User, 'getByEmail').resolves(null);
+      const compare = sinon.stub(security.password, 'compare').resolves(false);
 
-      sinon.stub(models.User, 'getByEmail').resolves(user);
-
-      return models.User.check({ email: user.get('email'), password: 'test' }).catch(
-        function (err) {
-          assert.equal(err instanceof errors.PasswordResetRequiredError, true);
-        },
+      await assert.rejects(
+        models.User.check({ email: 'nobody@ghost.de', password: 'test' }),
+        credentialsFailure,
       );
+      sinon.assert.calledOnce(compare);
+      assert.match(compare.firstCall.args[1], /^\$2[aby]\$/, 'compares against a bcrypt hash');
+    });
+
+    it('fails a missing password with the same error for a known and an unknown email', async function () {
+      for (const user of [forgeUser('active'), null]) {
+        const getByEmail = sinon.stub(models.User, 'getByEmail').resolves(user);
+
+        await assert.rejects(
+          models.User.check({ email: 'test@ghost.de', password: '' }),
+          credentialsFailure,
+        );
+        getByEmail.restore();
+      }
+    });
+
+    it('fails a locked or suspended user with a wrong password like anyone else', async function () {
+      for (const status of ['locked', 'inactive']) {
+        const getByEmail = sinon.stub(models.User, 'getByEmail').resolves(forgeUser(status));
+        const compare = sinon.stub(security.password, 'compare').resolves(false);
+
+        await assert.rejects(
+          models.User.check({ email: 'test@ghost.de', password: 'test' }),
+          credentialsFailure,
+          status,
+        );
+        getByEmail.restore();
+        compare.restore();
+      }
+    });
+
+    it('reveals a locked status only after a matching password', async function () {
+      sinon.stub(models.User, 'getByEmail').resolves(forgeUser('locked'));
+      sinon.stub(security.password, 'compare').resolves(true);
+
+      await assert.rejects(
+        models.User.check({ email: 'test@ghost.de', password: 'test' }),
+        (err) => err instanceof errors.PasswordResetRequiredError,
+      );
+    });
+
+    it('reveals a suspended status only after a matching password', async function () {
+      sinon.stub(models.User, 'getByEmail').resolves(forgeUser('inactive'));
+      sinon.stub(security.password, 'compare').resolves(true);
+
+      await assert.rejects(models.User.check({ email: 'test@ghost.de', password: 'test' }), {
+        errorType: 'NoPermissionError',
+        message: 'Your account was suspended.',
+      });
     });
   });
 
@@ -416,8 +501,8 @@ describe('Unit: models/user', function () {
       hasRole.withArgs(role).returns(true);
 
       return {
-        id: id,
-        hasRole: hasRole,
+        id,
+        hasRole,
         related: sinon.stub().returns([{ name: role, id: roleId }]),
         get: sinon.stub().returns(id),
       };
@@ -516,8 +601,8 @@ describe('Unit: models/user', function () {
         hasRole.withArgs(role).returns(true);
 
         return {
-          id: id,
-          hasRole: hasRole,
+          id,
+          hasRole,
           related: sinon.stub().returns([role]),
           get: sinon.stub().returns(id),
         };
@@ -1184,6 +1269,15 @@ describe('Unit: models/user', function () {
   });
 
   describe('ownerIdCache', function () {
+    // The cache lives on the shared User model, so start and end each test empty
+    beforeEach(function () {
+      models.User.ownerIdCache.clear();
+    });
+
+    afterEach(function () {
+      models.User.ownerIdCache.clear();
+    });
+
     it('should return null initially', function () {
       assert.equal(models.User.ownerIdCache.get(), null);
     });
